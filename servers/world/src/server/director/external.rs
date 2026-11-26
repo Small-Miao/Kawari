@@ -12,6 +12,12 @@ use std::{
 
 const MAX_FRAME: usize = 1024 * 1024;
 const METHODS: &[&str] = &[
+    "arm_damage_trigger",
+    "apply_script_status",
+    "refresh_script_status",
+    "remove_script_status",
+    "damage_targets",
+    "map_effect_once",
     "despawn_registered",
     "hide_actor",
     "set_animation_state",
@@ -309,6 +315,7 @@ pub struct Controller {
     config: Config,
     worker: Option<Worker>,
     sequence: u64,
+    event_sequence: u64,
     pending: Option<(u64, Instant)>,
     ready: bool,
     stopped: bool,
@@ -326,6 +333,7 @@ impl Controller {
             config,
             worker: None,
             sequence: 0,
+            event_sequence: 0,
             pending: None,
             ready: false,
             stopped: false,
@@ -373,13 +381,15 @@ impl Controller {
     pub fn flag(&self) -> u8 {
         self.config.flag
     }
-    pub fn event(&mut self, value: Json) {
+    pub fn event(&mut self, mut value: Json) {
         if self.stopped {
             return;
         }
         if self.events.len() >= 4096 {
             self.error = Some("C# 事件队列已满".into())
         } else {
+            self.event_sequence += 1;
+            value["eventSeq"] = self.event_sequence.into();
             self.events.push(value)
         }
     }
@@ -396,6 +406,12 @@ impl Controller {
             self.discard_pending = self.pending.is_some();
             self.events.push(json!({"kind":"reset"}));
         }
+    }
+    pub(super) fn reset_round(&mut self) {
+        // 团灭或脱战只重开当前轮次。尚在编译的切换请求用新快照重新验证。
+        let requested = self.candidate.take().map(|candidate| candidate.config.clone());
+        self.reset();
+        self.candidate = requested.map(|config| Box::new(Self::new(config)));
     }
     pub fn stop(&mut self) {
         self.worker = None;
@@ -434,6 +450,7 @@ impl Controller {
         self.sequence += 1;
         let actors:Vec<_>=director.current_actors.iter().map(|a|json!({
             "id":a.id.0,"player":a.is_player,"hp":a.hp,"maxHp":a.max_hp,"job":a.class_job,
+            "visible":a.visible,"targetable":a.targetable,
             "pos":a.position.0.to_array(),"rotation":a.rotation,"target":a.target.0,
             "enmity":a.enmity.iter().map(|id|id.0).collect::<Vec<_>>(),
             "actionCount":match director.player_vars.get(&a.id).and_then(|v|v.get("__action_count")){Some(EncounterVar::Int(n))=>*n,_=>0}
@@ -513,6 +530,8 @@ impl Controller {
         if self.pending.is_some() {
             return Ok(());
         }
+        // 作者脚本下一帧读回的显隐、位置和生命值须来自已完成的世界服批次。
+        if self.state["nativeScript"] == true && !director.tasks.is_empty() { return Ok(()); }
         if director.tasks.iter().any(|t| {
             matches!(
                 t,
@@ -554,6 +573,18 @@ impl DirectorData {
             return "当前副本没有 C# 控制器".into();
         };
         let result = match action {
+            "tower" | "default" => {
+                let mut config = controller.config.clone();
+                match config.args.windows(2).position(|pair| pair[0] == "--content") {
+                    Some(i) if matches!(config.args[i + 1].as_str(), "z3oy" | "training.marked-tower") => {
+                        config.args[i + 1] = if action == "tower" { "training.marked-tower" } else { "z3oy" }.into();
+                        self.vars.remove("controller.reload_error");
+                        controller.candidate = Some(Box::new(Controller::new(config)));
+                        "正在验证候选脚本，通过后切换本实例并重置本轮。".into()
+                    }
+                    _ => "点名落塔练习使用妖星乱舞场地。".into(),
+                }
+            }
             "reload" => {
                 self.vars.remove("controller.reload_error");
                 controller.candidate = Some(Box::new(Controller::new(controller.config.clone())));

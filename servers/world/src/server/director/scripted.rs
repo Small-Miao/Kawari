@@ -395,7 +395,7 @@ pub fn register<M: UserDataMethods<LuaDirector>>(methods: &mut M) {
         "begin_cast",
         |lua,
          this,
-         (source, action, seconds, target, omen_delay, position, spell_id): (
+         (source, action, seconds, target, omen_delay, position, spell_id, application): (
             u32,
             u32,
             f32,
@@ -403,10 +403,12 @@ pub fn register<M: UserDataMethods<LuaDirector>>(methods: &mut M) {
             Option<u8>,
             Option<Value>,
             Option<u16>,
+            Option<u64>,
         )| {
             validate_seconds(seconds)?;
             this.tasks.push(LuaDirectorTask::CastBar {
                 source_id: ObjectId(source),
+                application,
                 action_id: action,
                 cast_time: seconds,
                 omen_delay: omen_delay.unwrap_or(0),
@@ -430,9 +432,10 @@ pub fn register<M: UserDataMethods<LuaDirector>>(methods: &mut M) {
         });
         Ok(())
     });
-    methods.add_method_mut("end_cast", |_, this, (source, action): (u32, u32)| {
+    methods.add_method_mut("end_cast", |_, this, (source, action, application): (u32, u32, Option<u64>)| {
         this.tasks.push(LuaDirectorTask::EndScriptCast {
             source: ObjectId(source),
+            application,
             action,
         });
         Ok(())

@@ -1,11 +1,12 @@
 // 可重复的全副本和生命周期回归，不依赖游戏客户端。
 using System.Text.Json;
 using Kawari.Encounters;
-using MechanicSim_Server.Manager;
 
-var root=Path.GetFullPath(args.FirstOrDefault()??"resources/encounters/Definitions");
+using var archive = new ArchivedEncounters();
+var root=Path.GetFullPath(args.FirstOrDefault()??archive.Definitions);
 using var loader=new DefinitionLoader(root);
 var output=Path.GetFullPath("target/ultimate-analysis/csharp-commands.jsonl");
+Directory.CreateDirectory(Path.GetDirectoryName(output)!);
 using var trace=new StreamWriter(output,false,new System.Text.UTF8Encoding(false));
 var checks=0;ulong sequence=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);checks++;}
@@ -75,7 +76,7 @@ foreach(var count in new[]{1,8})
     for(var i=1;i<=3;i++){c.Advance(simulation.Frame((ulong)i+2,0,false,JsonSerializer.SerializeToElement(new{kind="variant_vote",vote=i})));Submit(c,simulation);}
     Check(simulation.Counts.GetValueOrDefault("variant_vote_route")==1&&simulation.Counts.GetValueOrDefault("map_effect")==3,"商客奇谭投票");
 }
-// 同帧顺序、条件超时、取消与原 MechanicSim 的等待后执行语义。
+// 同帧顺序、条件超时、取消与节点等待语义。
 {
     var seen=new List<int>();var definition=new TimeLineDef{TimeLineName="scheduler",TimeLinePhaseList=[new("P",[new(){NodeName="N",Duration=1,Events=[new(0,2,_=>seen.Add(2)),new(0,1,_=>seen.Add(1))]},new(){NodeName="W",Duration=1,WaitUntil=_=>false,Timeout=1}])]};
     var c=new EncounterContext(definition);var sim=new Simulation(1);c.Initialize(sim.Frame(1,0,false));
@@ -97,31 +98,8 @@ foreach(var count in new[]{1,8})
     Check(Math.Abs(sim.Actors[boss].pos[2]-103)<0.001,"按服务器时间和速度移动");
     c.Cancel();var before=sim.Actors[boss].pos;c.Advance(sim.Frame(6,3,true));Submit(c,sim);Check(sim.Actors[boss].pos.SequenceEqual(before),"取消后停止持续运动");
 }
-// 编译未改动的原工程 Action，驱动原样时间轴写法走到真实原生协议。
-{
-    var fixture=Path.GetFullPath("target/ultimate-analysis/mechanicsim-fixtures");Directory.CreateDirectory(fixture);
-    foreach(var file in Directory.GetFiles("controllers/EncounterHost.Tests/Fixtures","*.cs.txt"))File.Copy(file,Path.Combine(fixture,Path.GetFileNameWithoutExtension(file)),true);
-    File.Copy(Path.Combine(root,"Global.cs"),Path.Combine(fixture,"Global.cs"),true);
-    using var original=new DefinitionLoader(fixture);
-    var sim=new Simulation(1);var c=new EncounterContext(original.Definitions["original-style"].Build());
-    trace.WriteLine();c.Initialize(sim.Frame(1,0,false));Submit(c,sim);
-    Check(sim.Bindings.ContainsKey("ms:1001"),"原 GameObject 构造自动生成模型");
-    c.Advance(sim.Frame(2,0,true));Submit(c,sim);Check(!sim.Counts.ContainsKey("begin_cast"),"Duration 前禁止执行");
-    c.Advance(sim.Frame(3,2,true));Submit(c,sim);Check(sim.Counts.GetValueOrDefault("begin_cast")==1,"原 TryCast 注册动作");
-    c.Advance(sim.Frame(4,8.3,true));Submit(c,sim);Check(!sim.Counts.ContainsKey("play_action_targeted"),"读条完成前禁止结算");
-    c.Advance(sim.Frame(5,8.4,true));Submit(c,sim);Check(sim.Counts.GetValueOrDefault("play_action_targeted")==1,"原 OnActionCastEnd Execute 语义");
-    c.Advance(sim.Frame(6,11,true));Submit(c,sim);Check(!sim.Counts.ContainsKey("set_bgm"),"第二节点累计等待");
-    c.Advance(sim.Frame(7,12,true));Submit(c,sim);Check(sim.Counts.GetValueOrDefault("set_bgm")==1,"第二节点在第十二秒执行");
-    using(RaidManager.Enter(c))
-    {
-        var raid=RaidManager.Instance;var p=raid.Players[0];
-        Check(p.StatusList.Single().Stack==4,"原状态层数同步");p.ReduceStatusStack(1002);Check(p.StatusList.Single().Stack==3,"原 ReduceStatusStack 同步原生层数");p.RemoveStatus(1002);Check(p.PlayerVar.ContainsKey("removed"),"原状态移除回调");
-        var actor=raid.GetObjectByGameObjectId(1001)!;actor.TryCast(1004);actor.CurrentCast!.Cancel();
-    }
-    Submit(c,sim);var effects=sim.Counts.GetValueOrDefault("play_action_targeted");
-    c.Advance(sim.Frame(8,20,true));Submit(c,sim);Check(sim.Counts.GetValueOrDefault("play_action_targeted")==effects,"取消读条不得执行旧动作");
-    c.BeforeReplace();Check((bool)c.Definition.ScriptTimeline!.TimeLineVars["reset"],"原 OnTimeLineReset 已调用");
-    Check(c.D.Find("ms:1001") is null,"重置销毁演员");
-}
+NativeTrackRegression.Run(Check);
+AuthorApiRegression.Run(Check);
+MarkedTowerRegression.Run(loader, root, Check, Submit, () => trace.WriteLine());
 trace.Flush();
-Console.WriteLine($"PASS {checks} assertions; {sequence} native batches; {loader.Definitions.Count} timelines");
+Console.WriteLine($"PASS {checks} assertions; {sequence} native batches; {loader.Definitions.Count} regression timelines");

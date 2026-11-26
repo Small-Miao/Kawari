@@ -88,7 +88,21 @@ impl NetworkState {
 
     /// Inform clients that have spawned this actor, that it should be deleted.
     pub fn remove_actor(&mut self, instance: &mut Instance, actor_id: ObjectId) {
+        let is_player = matches!(instance.find_actor(actor_id), Some(NetworkedActor::Player { .. }));
+        if is_player {
+            if let Some(director) = &mut instance.director {
+                director.script_event(serde_json::json!({"kind":"player_left","actor":actor_id.0}));
+            }
+            super::effect::clear_script_marks(self,instance,actor_id,"Left");
+        }
         if let Some(director) = &mut instance.director {
+            director.report_cast(actor_id, false);
+            let lost = director.helpers.iter().find_map(|(key, id)|
+                (*id == actor_id && key.starts_with("script.")).then(|| key.clone()));
+            if let Some(key) = lost {
+                director.helpers.remove(&key);
+                director.script_event(serde_json::json!({"kind":"script_entity_gone","key":key}));
+            }
             director.runtime.cancel_actor(actor_id);
             director.runtime.controls.remove(&actor_id);
         }

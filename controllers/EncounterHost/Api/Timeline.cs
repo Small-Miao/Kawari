@@ -1,11 +1,26 @@
-// 参考 MechanicSim 的定义、阶段和节点结构，所有回调在实例时钟上串行执行。
+// 副本定义、阶段和节点，所有回调在实例时钟上串行执行。
 using System.Text.Json;
+using Kawari.Encounters.Scripting;
 namespace Kawari.Encounters;
 
 public interface ITimeLineDefinition { string DefinitionId { get; } TimeLineDef Build(); }
 public sealed record TimelineEvent(double At, int Order, Action<EncounterContext> Run);
 public sealed class TimeLineNode
 {
+    // 节点等待结束后启动轨道。轨道中的事件可以跨越后续节点。
+    public static TimeLineNode After(string name, double delay, params TimelineEvent[][] tracks)
+    {
+        var cues = tracks.SelectMany(track => track).OrderBy(cue => cue.At).ThenBy(cue => cue.Order).ToArray();
+        if (cues.Any(cue => !double.IsFinite(cue.At) || cue.At < 0 || cue.At > 604800))
+            throw new InvalidDataException($"节点 {name} 含无效的事件时间");
+        return new TimeLineNode
+        {
+            NodeName = name,
+            Duration = delay,
+            Events = cues.Length == 0 ? [] : [new TimelineEvent(delay, 0, context => context.StartTrack(cues))]
+        };
+    }
+
     public required string NodeName { get; init; }
     public double Duration { get; init; }
     public TimelineEvent[] Events { get; init; } = [];
@@ -19,6 +34,8 @@ public sealed class TimeLineNode
 public sealed record TimeLinePhase(string PhaseName, TimeLineNode[] TimeLineNodes);
 public sealed class TimeLineDef
 {
+    public IEncounterScript? Script { get; init; }
+    public ScriptResources? Resources { get; init; }
     public required string TimeLineName { get; init; }
     public TimeLinePhase[] TimeLinePhaseList { get; set; } = [];
     public Action<EncounterContext>? OnTimeLineInit { get; set; }
@@ -38,8 +55,6 @@ public sealed class TimeLineDef
     public Action<EncounterContext>? InitialScene { get; init; }
     public Action<EncounterContext>? InitialObjects { get; init; }
     public uint[] DebugShortcuts { get; init; } = [];
-    public MechanicSim_Server.Struct.TimeLineDef? ScriptTimeline { get; set; }
-    public MechanicSim_Server.Definition.DefinitionRegistry ScriptRegistry { get; set; }=new();
 }
 
 public sealed class TimelineRunner
@@ -93,6 +108,12 @@ public sealed class EncounterContext
     private readonly PriorityQueue<(long Epoch,Action<EncounterContext> Run),(double At,long Order)> schedule=new();
     private long epoch, order;
     private bool started;
+    private ScriptRuntime? script;
+    private static long nextInstance;
+    internal ulong InstanceId { get; }
+    internal ulong RoundId { get; }
+    private ulong lastSerial;
+    internal ulong NewSerial() => checked(++lastSerial);
     public NativeDirector D { get; } = new();
     public TimeLineDef Definition { get; }
     public TimelineRunner Timeline { get; }
@@ -111,30 +132,66 @@ public sealed class EncounterContext
     public ActorRef? Boss => D.Find(Definition.Actors?.Boss);
     public double? EnrageAt { get; set; }
     public EncounterContext(TimeLineDef definition,int seed=1974)
-    { Definition=definition; Timeline=new(definition); Motion=new(this); Scene=new(this); Actors=new(this); Mechanics=new(this); Random=new(seed); }
+        : this(definition, seed, (ulong)Interlocked.Increment(ref nextInstance), 1) { }
+    private EncounterContext(TimeLineDef definition, int seed, ulong instance, ulong round)
+    { InstanceId=instance; RoundId=round; Definition=definition; Timeline=new(definition); Motion=new(this); Scene=new(this); Actors=new(this); Mechanics=new(this); Random=new(seed); }
+    public EncounterContext NextRound(TimeLineDef definition, int seed)
+    {
+        BeforeReplace();
+        return new EncounterContext(definition, seed, InstanceId, checked(RoundId + 1)) { lastSerial = lastSerial };
+    }
     public T Get<T>(string key,Func<T> create) where T:notnull
     { if(!State.TryGetValue(key,out var value)) State[key]=value=create(); return (T)value; }
     public T? Find<T>(string key) where T:class => State.GetValueOrDefault(key) as T;
-    public void Initialize(InputFrame frame) { using var scope=MechanicSim_Server.Manager.RaidManager.Enter(this); D.Read(frame); Definition.OnTimeLineInit?.Invoke(this); }
+    public void Initialize(InputFrame frame)
+    {
+        D.Read(frame);
+        Definition.OnTimeLineInit?.Invoke(this);
+        if (Definition.Script is {} author)
+        {
+            script = new ScriptRuntime(this);
+            author.OnSetup(script.Round);
+            script.Dispatch();
+        }
+    }
     public void Reset(InputFrame frame)
-    { using var scope=MechanicSim_Server.Manager.RaidManager.Enter(this); Cancel(); started=false; Time=Delta=EventTime=0; Phase="waiting"; Status="等待开战"; D.ClearLocal(); D.Read(frame); Definition.OnReset?.Invoke(this); }
+    { Cancel(); started=false; Time=Delta=EventTime=0; Phase="waiting"; Status="等待开战"; D.ClearLocal(); D.Read(frame); Definition.OnReset?.Invoke(this); }
     public void BeforeReplace()
-    { using var scope=MechanicSim_Server.Manager.RaidManager.Enter(this); Cancel(); Definition.OnReset?.Invoke(this); Cancel(); }
+    { Cancel(); Definition.OnReset?.Invoke(this); Cancel(); }
     public void Advance(InputFrame frame)
     {
-        using var scope=MechanicSim_Server.Manager.RaidManager.Enter(this);
         if(!double.IsFinite(frame.time)||frame.time<0||frame.time+1e-8<Time) throw new InvalidDataException("实例时钟倒退或无效");
         Delta=frame.time-Time; Time=frame.time; EventTime=Time; D.Read(frame);
-        MechanicSim_Server.Manager.RaidManager.Instance.Update();
-        foreach(var e in frame.events) Definition.OnEvent?.Invoke(this,e);
+        script?.BeginFrame();
+        foreach(var e in frame.events)
+        {
+            if (script is not null && script.Round.Active)
+            {
+                EventTime = e.TryGetProperty("time", out var at) ? Math.Clamp(at.GetDouble(), 0, Time) : Time;
+                script.Input(e);
+                script.Dispatch();
+                EventTime = Time;
+            }
+            Definition.OnEvent?.Invoke(this,e);
+        }
         if(Phase is "complete" or "stopped") return;
-        if(frame.battle&&!started) { started=true; Status="运行中"; Definition.OnBattleStart?.Invoke(this); Timeline.Start(); }
+        if(frame.battle&&!started)
+        {
+            started=true; Status="运行中"; Definition.OnBattleStart?.Invoke(this);
+            if (script is not null)
+            {
+                Phase = "battle";
+                Definition.Script!.OnBattleStart(script.Round.Child("战斗"));
+                script.Dispatch();
+            }
+            Timeline.Start();
+        }
         if(Phase is "complete" or "stopped") return;
         var count=0;
         while(schedule.TryPeek(out var pending,out var due)&&due.At<=Time+1e-8)
         {
             if(++count>10000) throw new InvalidOperationException("本帧延时回调超过上限");
-            schedule.Dequeue(); if(pending.Epoch==epoch) { EventTime=due.At; pending.Run(this); }
+            schedule.Dequeue(); if(pending.Epoch==epoch) { EventTime=due.At; pending.Run(this); script?.Dispatch(); }
         }
         EventTime=Time;
         Definition.OnTick?.Invoke(this);
@@ -142,8 +199,37 @@ public sealed class EncounterContext
     }
     public void Schedule(double seconds,Action<EncounterContext> callback)
     { if(!double.IsFinite(seconds)||seconds<0||seconds>604800) throw new ArgumentOutOfRangeException(nameof(seconds)); schedule.Enqueue((epoch,callback),(EventTime+seconds,++order)); }
-    public void Cancel() { epoch++; schedule.Clear(); Timeline.Cancel(); Motion.Clear(); }
+    internal Action ScheduleOwned(double seconds, Action<EncounterContext> callback)
+    {
+        var entry = (epoch, callback);
+        Schedule(seconds, callback);
+        return () => schedule.Remove(entry, out _, out _);
+    }
+    internal void StartTrack(TimelineEvent[] cues)
+    {
+        var start = EventTime;
+        var generation = epoch;
+        try
+        {
+            foreach (var cue in cues)
+            {
+                if (epoch != generation) break;
+                EventTime = start;
+                if (start + cue.At > Time + 1e-8)
+                    Schedule(cue.At, cue.Run);
+                else
+                {
+                    EventTime = start + cue.At;
+                    cue.Run(this);
+                }
+            }
+        }
+        finally { EventTime = start; }
+    }
+    public void Cancel() { epoch++; schedule.Clear(); Timeline.Cancel(); Motion.Clear(); script?.Round.Dispose(); }
     public void Complete() { Phase="complete"; Status="已通关"; Cancel(); D.CancelPending(); D.Complete(); }
     public void Stop(string reason) { Phase="stopped"; Status=reason; Cancel(); Definition.OnStop?.Invoke(this); D.Stop(reason); }
-    public object Report() => new { name=Definition.TimeLineName,phase=Timeline.Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts };
+    public object Report() => Definition.Script is null
+        ? new { name=Definition.TimeLineName,phase=Timeline.Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts }
+        : new { name=Definition.TimeLineName,phase=Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts,nativeScript=true,round=RoundId };
 }

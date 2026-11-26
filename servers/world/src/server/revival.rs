@@ -362,6 +362,9 @@ pub(super) fn tick(network: &mut NetworkState, instance: &mut Instance, now: Ins
                 // 录像中这两个系统状态没有角色施加者，不能归到施术者或受术者。
                 statuses.add_with_source(p.weakness, 0, 100.0, ObjectId::default());
                 statuses.add_with_source(PROTECTION_STATUS, 0, 5.0, ObjectId::default());
+                if let Some(director) = &mut instance.director {
+                    director.script_event(serde_json::json!({"kind":"player_revived","actor":target.0}));
+                }
                 network.send_ac_in_range_inclusive_instance(
                     instance,
                     target,

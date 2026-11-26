@@ -186,7 +186,9 @@ impl ZoneConnection {
                     [_, "reset"] => "reset",
                     [_, "reload"] => "reload",
                     [_, "stop"] => "stop",
-                    _ => { self.send_notice("用法：!timeline status / reset / reload / stop").await; return true; }
+                    [_, "tower"] => "tower",
+                    [_, "default"] => "default",
+                    _ => { self.send_notice("用法：!timeline status / reset / reload / stop，妖星练习可选 tower / default").await; return true; }
                 };
                 let (reply, response) = tokio::sync::oneshot::channel();
                 self.handle.send(crate::ToServer::TimelineCommand(

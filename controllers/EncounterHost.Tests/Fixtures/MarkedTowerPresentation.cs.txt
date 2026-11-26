@@ -1,0 +1,27 @@
+// 仅由回归测试复制到临时定义目录，演出配置由此测试显式提供。
+using System;
+using Kawari.Encounters;
+using Kawari.Encounters.Scripting;
+
+namespace Script.Definitions.Training;
+
+public sealed partial class MarkedTower
+{
+    private static readonly OmenStyle Ring = new("test.ring");
+    private static readonly MapEffectKey Idle = new("test.floor.idle");
+    private static readonly MapEffectKey Lit = new("test.floor.lit");
+
+    static partial void ConfigurePresentation(ScriptResources resources)
+    {
+        var cast = new ActionKey("test.omen.cast");
+        resources.Actions[cast] = 29452;
+        resources.Omens[Ring] = new(TowerHelper, cast, new Circle(Position.Zero, Radius));
+        resources.MapEffects[Idle] = new(1, 4, 8);
+        resources.MapEffects[Lit] = new(1, 1, 2);
+    }
+
+    static partial void PrepareArena(IEncounterScope round) => round.Scene.MapEffect(Idle);
+    static partial void ShowTower(IEncounterScope tower, Circle area, TimeSpan duration) =>
+        tower.Scene.SpawnOmen(area, Ring, duration);
+    static partial void TowerSoaked(IEncounterScope tower) => tower.Scene.MapEffect(Lit);
+}

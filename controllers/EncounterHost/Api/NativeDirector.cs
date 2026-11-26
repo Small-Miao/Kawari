@@ -28,7 +28,8 @@ public sealed class NativeDirector
         Emit("spawn_actor",key,wire); pendingActors[key]=spec.Copy(); removed.Remove(key);
         var actor=new ActorRef(0,key); poses[actor]=(spec.Pos,spec.Rotation); return actor;
     }
-    public void Despawn(string key) { if(Find(key) is {} actor) Emit("despawn_registered",key); removed.Add(key); pendingActors.Remove(key); }
+    public void Despawn(string key) { if(Find(key) is {} actor) Emit("despawn_registered",key); Forget(key); }
+    internal void Forget(string key) { removed.Add(key); pendingActors.Remove(key); poses.Remove(new(0,key)); }
     public ActorRef SpawnEObj(string key, Params spec) { Emit("spawn_event_object",key,spec); pendingActors[key]=spec.Copy(); removed.Remove(key); return key; }
     public void Move(ActorRef actor, Position pos, double rotation, bool slide=false)
     { Emit(slide?"slide_actor":"move_actor",actor,pos,rotation); poses[actor]=(pos,rotation); }
@@ -54,7 +55,7 @@ public sealed class NativeDirector
     public void Rect(Params p) => Emit("aoe_rect",p);
     public void Cone(Params p) => Emit("aoe_cone",p);
     public void Raid(Params p) => Emit("raidwide",p);
-    public void DirectorEvent(uint id, params uint[] args) => Emit("director_event",id,args);
+    public void DirectorEvent(uint id, params object?[] args) => Emit("director_event",id,args);
     public void SetBgm(uint id) => Emit("set_bgm",id);
     public void Weather(byte id,double fade=0) => Emit("set_weather",id,fade);
     public void MapEffect(byte index,ushort state,ushort timeline) => Emit("map_effect",index,timeline,state);

@@ -39,6 +39,13 @@ public sealed class Simulation(int playerCount)
                     var moved=Id(args[0]);if(Actors.TryGetValue(moved,out var actor))Actors[moved]=actor with{pos=Position(args[1]),rotation=args[2].GetDouble()};break;
                 case "set_target":
                     var from=Id(args[0]);if(Actors.TryGetValue(from,out var source))Actors[from]=source with{target=Id(args[1])};break;
+                case "set_visible": case "set_targetable":
+                    var controlled = Id(args[0]);
+                    if (Actors.TryGetValue(controlled, out var current))
+                        Actors[controlled] = operation.method == "set_visible"
+                            ? current with { visible = args[1].GetBoolean() }
+                            : current with { targetable = args[1].GetBoolean() };
+                    break;
                 case "gain_effect":
                     var target=Id(args[0]);var status=args[1].GetUInt16();statuses[(target,status)]=new(target,status,args[2].GetUInt16(),args[3].GetDouble(),args.GetArrayLength()>4?Id(args[4]):0);break;
                 case "remove_effect":statuses.Remove((Id(args[0]),args[1].GetUInt16()));break;

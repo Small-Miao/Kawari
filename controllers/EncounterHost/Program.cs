@@ -37,7 +37,7 @@ try
         else if(frame.events.Any(e=>e.TryGetProperty("kind",out var kind)&&kind.GetString()=="reset"))
         {
             if(context.Definition.PreserveStateOnReset)context.Reset(frame);
-            else { context.BeforeReplace(); context=new EncounterContext(definition.Build(),Random.Shared.Next());context.Initialize(frame); }
+            else { context=context.NextRound(definition.Build(),Random.Shared.Next());context.Initialize(frame); }
             context.D.Commands.Insert(0,new Operation("director_event",[0x8000001Bu,new uint[]{1,0,0,0}]));
         }
         else context.Advance(frame);

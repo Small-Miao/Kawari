@@ -133,6 +133,8 @@ fn ultimate_replays_have_complete_action_classification_and_execute_lua_timeline
                 id: ObjectId(100 + i as u32),
                 enmity: vec![],
                 is_player: true,
+                visible: true,
+                targetable: true,
                 is_boss: false,
                 position: Position(Vec3::new(90.0 + i as f32 * 2.0, 0.0, 102.0)),
                 rotation: 0.0,
@@ -169,6 +171,8 @@ fn ultimate_replays_have_complete_action_classification_and_execute_lua_timeline
                             id: a.id,
                             enmity: vec![ObjectId(100), ObjectId(101)],
                             is_player: false,
+                            visible: true,
+                            targetable: true,
                             is_boss: a.boss,
                             position: a.position,
                             rotation: a.rotation,
@@ -222,6 +226,7 @@ fn ultimate_replays_have_complete_action_classification_and_execute_lua_timeline
                     index,
                     state,
                     timeline_id,
+                    ..
                 } => Some(vec![*index as u16, *state, *timeline_id]),
                 _ => None,
             })
@@ -309,7 +314,7 @@ fn ultimate_replays_have_complete_action_classification_and_execute_lua_timeline
                             hits += 1;
                         }
                     }
-                    LuaDirectorTask::MapEffect { index, state, timeline_id } => {
+                    LuaDirectorTask::MapEffect { index, state, timeline_id, .. } => {
                         if content == "z3oz" {
                             assert!(!(12..=19).contains(&index) || (state, timeline_id) != (4, 8),
                                 "陨石未死亡时不得按录像时间播放爆碎");
@@ -389,7 +394,7 @@ fn ultimate_replays_have_complete_action_classification_and_execute_lua_timeline
                     }).unwrap();
                     let events = drain(&mut ld);
                     if repeated { assert!(events.is_empty()); }
-                    else { assert!(matches!(&events[..], [LuaDirectorTask::MapEffect { index: i, state: 4, timeline_id: 8 }] if *i == index)); }
+                    else { assert!(matches!(&events[..], [LuaDirectorTask::MapEffect { index: i, state: 4, timeline_id: 8, .. }] if *i == index)); }
                 }
                 count += 1;
             }

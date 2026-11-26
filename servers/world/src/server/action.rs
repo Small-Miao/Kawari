@@ -2358,11 +2358,13 @@ pub fn execute_action(
                             })
                         });
                     if let Some(status) = dispel {
-                        super::effect::remove_effect_and_notify(
+                        super::effect::remove_source_with_reason(
                             &network,
                             instance,
                             resolved_request.target.object_id,
                             status.effect_id,
+                            status.source_actor_id,
+                            "Dispelled",
                         );
                         effects_builder
                             .effects

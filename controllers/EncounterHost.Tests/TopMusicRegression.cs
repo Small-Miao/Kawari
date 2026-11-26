@@ -1,6 +1,5 @@
 using System.Text.Json;
 using Kawari.Encounters;
-using MechanicSim_Server.Manager;
 
 // 欧米茄音乐必须在过场释放后交接，旧转场任务不能污染重置后的场景。
 internal static class TopMusicRegression
@@ -57,7 +56,7 @@ internal static class TopMusicRegression
 
             Initialize();Transition();
             context.D.Commands.Clear();
-            using(RaidManager.Enter(context))context.Stop("音乐回归：停止最终阶段");
+            context.Stop("音乐回归：停止最终阶段");
             Capture();
             check(cues[^2] is {Event:0x80000001,Value:964},"停止最终阶段应保存前阶段曲目");
             check(cues.LastOrDefault() is {Event:0x80000005,Value:0},"停止最终阶段应解除临时音乐覆盖并恢复曲目");
@@ -71,7 +70,7 @@ internal static class TopMusicRegression
                 context=new EncounterContext(loader.Definitions["z3oz"].Build());cues.Clear();Initialize();
                 Advance(0);Advance(stopAt);
                 context.D.Commands.Clear();
-                using(RaidManager.Enter(context))context.Stop("音乐回归：取消转场");
+                context.Stop("音乐回归：取消转场");
                 Capture();
                 check(cues[^2] is {Event:0x80000001,Value:964},"取消转场应保存恢复曲目 964");
                 check(cues.LastOrDefault() is {Event:0x80000005,Value:0},"取消转场应解除临时音乐覆盖并恢复曲目");

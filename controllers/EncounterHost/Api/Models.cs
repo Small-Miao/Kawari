@@ -45,7 +45,8 @@ public sealed class Params : Dictionary<string, object?>
 
 public sealed record Operation(string method, object?[] args);
 public sealed record StatusSpec(ushort id, ushort param, double duration);
-public sealed record ActorSnapshot(uint id, bool player, uint hp, uint maxHp, byte job, double[] pos, double rotation, uint target, uint[] enmity, ulong actionCount=0)
+public sealed record ActorSnapshot(uint id, bool player, uint hp, uint maxHp, byte job, double[] pos, double rotation, uint target, uint[] enmity, ulong actionCount=0,
+    bool? visible=null, bool? targetable=null)
 {
     [JsonIgnore] public Position Position => new(pos[0], pos[1], pos[2]);
 }

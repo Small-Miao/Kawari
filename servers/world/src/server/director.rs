@@ -1,5 +1,6 @@
 //! 副本 Lua 接口、战斗生命周期与网络任务执行。
 mod runtime;
+pub(super) mod authoring;
 mod scripted;
 mod control;
 pub(super) mod external;
@@ -103,6 +104,7 @@ fn cancel_actor_cast(network: Arc<Mutex<NetworkState>>, instance: &mut Instance,
         .or_else(|| director.runtime.omens.get(&actor))
         .map(|c| c.1)
         .unwrap_or(0);
+    director.report_cast(actor, false);
     director.runtime.cancel_actor(actor);
     if let Some(NetworkedActor::Npc { cast_locked, .. }) = instance.find_actor_mut(actor) {
         *cast_locked = false;
@@ -189,6 +191,8 @@ impl EncounterVar {
 /// the high-frequency encounter tick can stay pure-`data` and the Lua director stays detached.
 #[derive(Debug, Clone)]
 pub struct ActorSnapshot {
+    pub visible: bool,
+    pub targetable: bool,
     pub enmity: Vec<ObjectId>,
     pub id: ObjectId,
     pub is_player: bool,
@@ -297,6 +301,7 @@ pub struct PendingAoe {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LuaDirectorTask {
+    Authored(authoring::ScriptTask),
     SpawnScriptObject(kawari::ipc::zone::SpawnObject),
     PlayActorTimelines {
         actors: [ObjectId; 10],
@@ -317,10 +322,12 @@ pub enum LuaDirectorTask {
     },
     EndScriptCast {
         source: ObjectId,
+        application: Option<u64>,
         action: u32,
     },
     SpawnScriptActor(scripted::ScriptActor),
     ArmHitTrigger(ObjectId),
+    ArmDamageTrigger(ObjectId),
     HideEObj {
         base_id: u32,
     },
@@ -428,6 +435,7 @@ pub enum LuaDirectorTask {
         index: u8,
         timeline_id: u16,
         state: u16,
+        persistent: bool,
     },
     /// Spawn a named helper actor (cast/AoE source, telegraph carrier) from a base BNpc id.
     SpawnHelper {
@@ -443,6 +451,7 @@ pub enum LuaDirectorTask {
     /// Show an enemy cast bar from `source` for `action_id` lasting `cast_time` seconds.
     CastBar {
         source_id: ObjectId,
+        application: Option<u64>,
         action_id: u32,
         cast_time: f32,
         omen_delay: u8,
@@ -525,6 +534,7 @@ pub enum LuaDirectorTask {
     /// NPC with an active cast lock) clear it server-side.
     InterruptCast {
         target: ObjectId,
+        application: Option<u64>,
     },
 }
 
@@ -589,6 +599,7 @@ pub struct ScheduledEvent {
 impl UserData for LuaDirector {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         scripted::register(methods);
+        authoring::register(methods);
         methods.add_method_mut("hide_eobj", |_, this, base_id: u32| {
             this.tasks.push(LuaDirectorTask::HideEObj { base_id });
             Ok(())
@@ -1041,6 +1052,7 @@ impl UserData for LuaDirector {
                     index,
                     timeline_id,
                     state: state.unwrap_or(1),
+                    persistent: true,
                 });
                 Ok(())
             },
@@ -1333,6 +1345,7 @@ impl UserData for LuaDirector {
                 validate_seconds(cast_time)?;
                 this.tasks.push(LuaDirectorTask::CastBar {
                     source_id: ObjectId(source),
+                    application: None,
                     action_id: action,
                     cast_time,
                     omen_delay: 0,
@@ -1555,7 +1568,7 @@ impl UserData for LuaDirector {
         // Interrupt `target`'s in-progress cast (bossmod 0x4C). {target}.
         methods.add_method_mut("interrupt_cast", |_, this, params: Table| {
             let target = ObjectId(params.get::<u32>("target")?);
-            this.tasks.push(LuaDirectorTask::InterruptCast { target });
+            this.tasks.push(LuaDirectorTask::InterruptCast { target, application: params.get("application")? });
             Ok(())
         });
     }
@@ -1762,9 +1775,9 @@ impl DirectorData {
         }
     }
 
-    pub fn gimmick_accessor(&mut self, actor_id: ObjectId, id: u32, params: &[i32]) {
+    pub fn gimmick_accessor(&mut self, actor_id: ObjectId, object_id: ObjectId, id: u32, params: &[i32]) {
         if let Some(controller) = &mut self.external {
-            controller.event(serde_json::json!({"kind":"gimmick","actor":actor_id.0,"id":id,"params":params})); return;
+            controller.event(serde_json::json!({"kind":"gimmick","actor":actor_id.0,"object":object_id.0,"id":id,"params":params})); return;
         }
         let mut run_script = || {
             let mut lua_director = self.create_lua_director();
@@ -1809,6 +1822,10 @@ impl DirectorData {
     }
 
     pub fn on_actor_death(&mut self, bnpc_id: u32, position: Position, actor_id: ObjectId) {
+        if self.runtime.active_casts.get(&actor_id).is_some_and(|c| c.application.is_some()) {
+            self.report_cast(actor_id, false);
+            self.runtime.cancel_actor(actor_id);
+        }
         // Only unseal a boss arena if one was configured (dungeon bosses). Trial bosses spawned via
         // `spawn_boss_base` have no wall (wall_id == 0); unsealing it would HideEObj(0) and emit a
         // blank "<place> seal lifted" log message.
@@ -1966,6 +1983,7 @@ impl DirectorData {
         self.runtime.cancel_all();
         self.runtime.status_changes.clear();
         self.tasks.clear();
+        self.release_script_statuses();
         for ((actor_id, id), source) in self.runtime.owned_effects.drain() {
             self.tasks.push(LuaDirectorTask::RemoveEffect {
                 actor_id,
@@ -2028,7 +2046,7 @@ impl DirectorData {
             boss.state = DirectorBossState::Open;
         }
         if let Some(controller) = &mut self.external {
-            if reinitialize { controller.reset(); } else { controller.stop(); }
+            if reinitialize { controller.reset_round(); } else { controller.stop(); }
         } else { self.run_lifecycle_callback(if reinitialize { "onReset" } else { "onStop" }); }
     }
 
@@ -2038,6 +2056,7 @@ impl DirectorData {
     /// values. Does NOT fire `onReset` or reopen the arena (the duty is over, not being retried).
     pub fn stop_timeline(&mut self) {
         if let Some(controller) = &mut self.external { controller.stop(); }
+        self.release_script_statuses();
         for ((actor_id, id), source) in self.runtime.owned_effects.drain() {
             self.tasks.push(LuaDirectorTask::RemoveEffect {
                 actor_id,
@@ -2053,7 +2072,7 @@ impl DirectorData {
             .copied()
             .collect::<std::collections::HashSet<_>>()
         {
-            self.tasks.push(LuaDirectorTask::InterruptCast { target });
+            self.tasks.push(LuaDirectorTask::InterruptCast { target, application: None });
         }
         self.runtime.cancel_all();
         self.runtime.status_changes.clear();
@@ -2232,7 +2251,7 @@ impl DirectorData {
 
     pub fn on_actor_aggro(&mut self, id: u32) {
         // 木桩支持攻击、挑衅或感知开场，用户已确认这些触发方式均可。
-        if self
+        if !self.runtime.requires_damage && self
             .bosses
             .get(&id)
             .is_some_and(|b| Some(b.actor_id) == self.runtime.hit_trigger)
@@ -2338,7 +2357,7 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
     if let Some(trigger) = instance
         .director
         .as_ref()
-        .and_then(|d| d.runtime.hit_trigger)
+        .and_then(|d| d.runtime.hit_trigger.filter(|_| !d.runtime.requires_damage))
         && let Some(dummy) = instance.find_actor(trigger)
     {
         let engaged = dummy.npc_hate_list().is_some_and(|h| !h.is_empty())
@@ -2427,6 +2446,7 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
         .iter()
         .filter_map(|(id, actor)| match actor {
             NetworkedActor::Player { spawn, .. } => Some(ActorSnapshot {
+                visible: true, targetable: true,
                 enmity: vec![],
                 id: *id,
                 is_player: true,
@@ -2438,7 +2458,8 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
                 class_job: spawn.common.class_job,
                 target: spawn.common.target_id.object_id,
             }),
-            NetworkedActor::Npc { spawn, .. } => Some(ActorSnapshot {
+            NetworkedActor::Npc { spawn, visible, targetable, .. } => Some(ActorSnapshot {
+                visible: *visible, targetable: *targetable,
                 enmity: {
                     let mut values: Vec<_> = actor
                         .npc_hate_list()
@@ -2535,6 +2556,7 @@ pub fn director_tick(
 
     for task in &tasks {
         match task {
+            LuaDirectorTask::Authored(task) => authoring::execute(task, network.clone(), instance),
             LuaDirectorTask::SpawnScriptObject(object) => {
                 let mut object = *object;
                 // 带 LGB 绑定的场景物件由练习控制器管理，避免同时保留两个同布局对象。
@@ -2621,10 +2643,14 @@ pub fn director_tick(
                     DestinationNetwork::ZoneClients,
                 );
             }
-            LuaDirectorTask::EndScriptCast { source, action } => {
-                let runtime = &mut instance.director.as_mut().unwrap().runtime;
-                if runtime.casts.get(source).is_some_and(|c| c.1 == *action) {
+            LuaDirectorTask::EndScriptCast { source, action, application } => {
+                let director = instance.director.as_mut().unwrap();
+                if !director.matches_cast(*source, *application) { continue; }
+                if director.runtime.casts.get(source).is_some_and(|c| c.1 == *action) {
+                    director.report_cast(*source, true);
+                    let runtime = &mut director.runtime;
                     runtime.casts.remove(source);
+                    runtime.active_casts.remove(source);
                     if let Some(NetworkedActor::Npc { cast_locked, .. }) =
                         instance.find_actor_mut(*source)
                     {
@@ -2635,8 +2661,10 @@ pub fn director_tick(
             LuaDirectorTask::SpawnScriptActor(actor) => {
                 scripted::spawn(instance, &gamedata, actor, &mut bosses);
             }
-            LuaDirectorTask::ArmHitTrigger(actor) => {
-                instance.director.as_mut().unwrap().runtime.hit_trigger = Some(*actor);
+            LuaDirectorTask::ArmHitTrigger(actor) | LuaDirectorTask::ArmDamageTrigger(actor) => {
+                let runtime = &mut instance.director.as_mut().unwrap().runtime;
+                runtime.hit_trigger = Some(*actor);
+                runtime.requires_damage = matches!(task, LuaDirectorTask::ArmDamageTrigger(_));
             }
             LuaDirectorTask::HideEObj { base_id } => {
                 let Some(actor_id) = instance.find_object_by_eobj_id(*base_id) else {
@@ -2832,11 +2860,11 @@ pub fn director_tick(
                 id,
                 source,
             } => {
-                let status = instance
-                    .find_actor(*actor_id)
-                    .and_then(|a| a.status_effects())
-                    .and_then(|s| s.get(*id));
-                if status.is_some_and(|e| source.is_none_or(|s| s == e.source_actor_id)) {
+                if let Some(source) = source {
+                    if super::effect::remove_source_with_reason(&network,instance,*actor_id,*id,*source,"Script").is_some() {
+                        super::effect::send_effects_list_with(&mut network.lock(),instance,*actor_id);
+                    }
+                } else {
                     remove_effect_instance(network.clone(), instance, *actor_id, *id);
                 }
             }
@@ -3121,10 +3149,13 @@ pub fn director_tick(
                 index,
                 timeline_id,
                 state,
+                persistent,
             } => {
-                let maps = &mut instance.director.as_mut().unwrap().runtime.map_effects;
-                maps.retain(|(i, _)| i != index);
-                maps.push((*index, (*state, *timeline_id)));
+                if *persistent {
+                    let maps = &mut instance.director.as_mut().unwrap().runtime.map_effects;
+                    maps.retain(|(i, _)| i != index);
+                    maps.push((*index, (*state, *timeline_id)));
+                }
                 let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::DirectorMapEffect {
                     handler_id: director_id,
                     state: *state,
@@ -3160,6 +3191,7 @@ pub fn director_tick(
             }
             LuaDirectorTask::DespawnActor { actor_id } => {
                 bosses.retain(|_, boss| boss.actor_id != *actor_id);
+                instance.director.as_mut().unwrap().report_cast(*actor_id, false);
                 let runtime = &mut instance.director.as_mut().unwrap().runtime;
                 runtime.initial_bosses.remove(actor_id);
                 runtime.initial_controls.remove(actor_id);
@@ -3175,6 +3207,7 @@ pub fn director_tick(
             }
             LuaDirectorTask::CastBar {
                 source_id,
+                application,
                 action_id,
                 cast_time,
                 omen_delay,
@@ -3182,6 +3215,7 @@ pub fn director_tick(
                 spell_id,
                 position: cast_position,
             } => {
+                instance.director.as_mut().unwrap().report_cast(*source_id, false);
                 instance
                     .director
                     .as_mut()
@@ -3196,6 +3230,15 @@ pub fn director_tick(
                     .find_actor(*source_id)
                     .map(|a| a.rotation())
                     .unwrap_or(0.0);
+
+                let runtime = &mut instance.director.as_mut().unwrap().runtime;
+                runtime.active_casts.insert(*source_id, runtime::ActiveCast {
+                    application: *application,
+                    token: runtime.casts[source_id].0,
+                    expires: Instant::now() + Duration::from_secs_f32(*cast_time),
+                    action: *action_id, spell: spell_id.unwrap_or(*action_id as u16),
+                    rotation, target: *target_id, position: cast_position.unwrap_or(position),
+                });
 
                 // Freeze the caster for the duration of the cast (cleared when the cast's effect
                 // resolves) so it doesn't keep chasing/meleeing the player while "reading" the cast.
@@ -3633,8 +3676,10 @@ pub fn director_tick(
                 );
                 update_actor_hp_mp(network.clone(), instance, *target);
             }
-            LuaDirectorTask::InterruptCast { target } => {
-                interrupt_actor(network.clone(), instance, *target);
+            LuaDirectorTask::InterruptCast { target, application } => {
+                if instance.director.as_ref().unwrap().matches_cast(*target, *application) {
+                    interrupt_actor(network.clone(), instance, *target);
+                }
             }
         }
     }
@@ -3736,6 +3781,10 @@ fn send_single_effect(
 /// HP. Called from a precise tokio timer (not the 8Hz tick) so the snapshot lands exactly on time —
 /// a player who walked out before activation is spared, matching retail's reaction window.
 pub fn resolve_aoe(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, aoe: PendingAoe) {
+    resolve_aoe_with_presentation(network, instance, aoe, true);
+}
+
+fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, aoe: PendingAoe, play_action: bool) {
     let visual = aoe.effect_source.unwrap_or(aoe.source_id);
     if !instance
         .find_actor(aoe.source_id)
@@ -3960,6 +4009,11 @@ pub fn resolve_aoe(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, a
         ));
     }
 
+    if !play_action {
+        for target in hit_players { update_actor_hp_mp(network.clone(), instance, target); }
+        return;
+    }
+
     // Allocate the global action sequence up front — both the effect packet and its per-target
     // `EffectResultBasic` confirmation must carry the SAME value, or the client can't link them.
     let global_sequence = {
@@ -4155,7 +4209,7 @@ pub fn handle_director_messages(data: Arc<Mutex<WorldServer>>, msg: &ToServer) -
             };
 
             if let Some(director) = &mut instance.director {
-                director.gimmick_accessor(*from_actor_id, id, params);
+                director.gimmick_accessor(*from_actor_id, *from_object_id, id, params);
             } else {
                 tracing::warn!("Expected a director when recieving a GimmickAccessor?");
             }

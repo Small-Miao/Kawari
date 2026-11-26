@@ -79,11 +79,19 @@ pub struct StatusEffects {
     magnitudes: std::collections::HashMap<u16,u16>,
     /// 持续效果按施加者独立占槽；减伤/护盾仍遵循同名互斥规则。
     source_scoped:std::collections::HashSet<u16>,
+    authored_scopes: std::collections::HashSet<u16>,
     dirty: bool,
 }
 
 impl StatusEffects {
-    fn scoped(&self,id:u16)->bool{self.source_scoped.contains(&id)||matches!(id,2586|1182|1847|1848|2600|2601|2605|3899)}
+    pub(crate) fn scope_authored_status(&mut self, id: u16, enabled: bool) {
+        if enabled {
+            self.authored_scopes.insert(id);
+        } else if self.authored_scopes.contains(&id) && self.status_effects.iter().filter(|e| e.effect_id == id).take(2).count() < 2 {
+            self.authored_scopes.remove(&id);
+        }
+    }
+    fn scoped(&self,id:u16)->bool{self.authored_scopes.contains(&id)||self.source_scoped.contains(&id)||matches!(id,2586|1182|1847|1848|2600|2601|2605|3899)}
     pub fn set_magnitude(&mut self,id:u16,value:u16){if self.get(id).is_some(){self.magnitudes.insert(id,value);}}
     pub fn magnitude(&self,id:u16)->Option<u16>{self.get(id).map(|s|self.magnitudes.get(&id).copied().unwrap_or(s.param))}
     pub fn add(&mut self, effect_id: u16, effect_param: u16, duration: f32) {

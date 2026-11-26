@@ -790,8 +790,22 @@ fn set_character_mode(
             return;
         }
 
+        let was_dead = actor.get_common_spawn().mode == CharacterMode::Dead;
+        let is_player = actor.get_player_spawn().is_some();
+        let alive = actor.get_common_spawn().health_points > 0;
         actor.get_common_spawn_mut().mode = mode;
         actor.get_common_spawn_mut().mode_arg = mode_arg;
+        if is_player && let Some(director) = &mut instance.director {
+            let event = if !was_dead && mode == CharacterMode::Dead { Some("player_died") }
+                else if was_dead && mode != CharacterMode::Dead && alive { Some("player_revived") }
+                else { None };
+            if let Some(kind) = event {
+                director.script_event(serde_json::json!({"kind":kind,"actor":from_actor_id.0}));
+                if mode == CharacterMode::Dead {
+                    effect::clear_script_marks(network,instance,from_actor_id,"Death");
+                }
+            }
+        }
     }
 
     // Inform actors
@@ -1643,6 +1657,11 @@ fn server_logic_tick(
                                     let _ = handle
                                         .send(FromServer::ActorControl(*other_id, control.clone()));
                                 }
+                            }
+                            if let Some(cast) = instance.director.as_ref()
+                                .and_then(|d| d.remaining_cast(*other_id, std::time::Instant::now()))
+                            {
+                                let _ = handle.send(FromServer::PacketSegment(cast, *other_id));
                             }
                         } else {
                             // Early exit if the client refuses to spawn any more actors

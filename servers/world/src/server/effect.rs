@@ -225,17 +225,10 @@ pub fn gain_effect_instance(
         return 0;
     };
     let effect = status_effects.get_from(effect_id,effect_source_actor_id).unwrap();
+    let position = actor.position();
     if let Some(director) = &mut instance.director {
-        if director.battle_started_at.is_some() {
-            director
-                .runtime
-                .status_changes
-                .push(super::director::StatusChange {
-                    actor: from_actor_id,
-                    effect,
-                    gained: true,
-                });
-        }
+        let token = director.runtime.script_statuses.get(&(from_actor_id,effect_id,effect_source_actor_id)).copied();
+        director.record_status_change(super::director::StatusChange { actor: from_actor_id, effect, gained: true }, token, "", position);
         // 外部刷新接管同 ID 状态时，不让副本重置误删新来源状态。
         if director
             .runtime
@@ -294,26 +287,37 @@ pub(super) fn remove_effect_and_notify(
 }
 
 fn remove_effect_source_and_notify(network:&Arc<Mutex<NetworkState>>,instance:&mut Instance,actor_id:ObjectId,effect_id:u16,source:ObjectId)->Option<StatusEffect>{
-    let statuses = instance.find_actor_mut(actor_id)?.status_effects_mut()?;
+    remove_source_with_reason(network,instance,actor_id,effect_id,source,"Unknown")
+}
+
+pub(super) fn remove_source_with_reason(network:&Arc<Mutex<NetworkState>>,instance:&mut Instance,actor_id:ObjectId,effect_id:u16,source:ObjectId,reason:&str)->Option<StatusEffect>{
+    remove_source_locked(&mut network.lock(),instance,actor_id,effect_id,source,reason)
+}
+
+pub(super) fn clear_script_marks(network:&mut NetworkState,instance:&mut Instance,actor:ObjectId,reason:&str) {
+    let Some(director) = &instance.director else { return };
+    let mut keys: Vec<_> = director.runtime.script_statuses.keys().filter(|(target,_,_)| *target==actor).copied().collect();
+    if keys.is_empty() {return;}
+    keys.sort_by_key(|(_,id,source)| (*id,source.0));
+    for (_,id,source) in keys { remove_source_locked(network,instance,actor,id,source,reason); }
+    send_effects_list_with(network,instance,actor);
+}
+
+fn remove_source_locked(network:&mut NetworkState,instance:&mut Instance,actor_id:ObjectId,effect_id:u16,source:ObjectId,reason:&str)->Option<StatusEffect>{
+    let actor = instance.find_actor_mut(actor_id)?;
+    let position = actor.position();
+    let statuses = actor.status_effects_mut()?;
     let effect = statuses.get_from(effect_id,source)?;
     statuses.remove_from(effect_id,source);
     if let Some(director) = &mut instance.director {
-        director
-            .runtime
-            .owned_effects
-            .remove(&(actor_id, effect_id));
-        if director.battle_started_at.is_some() {
-            director
-                .runtime
-                .status_changes
-                .push(super::director::StatusChange {
-                    actor: actor_id,
-                    effect,
-                    gained: false,
-                });
+        if director.runtime.owned_effects.get(&(actor_id, effect_id)) == Some(&source) {
+            director.runtime.owned_effects.remove(&(actor_id, effect_id));
         }
+        let token = director.runtime.script_statuses.remove(&(actor_id,effect_id,source));
+        director.record_status_change(super::director::StatusChange { actor:actor_id, effect, gained:false },token,reason,position);
     }
-    network.lock().send_ac_in_range_inclusive_instance(
+    super::director::authoring::update_status_scope(instance, actor_id, effect_id);
+    network.send_ac_in_range_inclusive_instance(
         instance,
         actor_id,
         ActorControlCategory::LoseEffect {
@@ -346,7 +350,7 @@ pub(super) fn expire_effects(
             if effect_id == 3532 {
                 super::limit_break::expire_magic_number(network.clone(), instance, actor_id);
             }
-            if let Some(effect) = remove_effect_source_and_notify(network, instance, actor_id, effect_id,source) {
+            if let Some(effect) = remove_source_with_reason(network, instance, actor_id, effect_id,source,"Expired") {
                 if effect_id == 3903 {
                     super::jobs::white_mage::grant_divine_caressed(
                         &mut network.lock(),
@@ -381,10 +385,8 @@ pub(super) fn clear_job_effects(
             if effect.effect_id != 0
                 && (actor_id == owner || effect.source_actor_id == owner)
                 && !instance.director.as_ref().is_some_and(|director| {
-                    director
-                        .runtime
-                        .owned_effects
-                        .contains_key(&(actor_id, effect.effect_id))
+                    director.runtime.owned_effects.get(&(actor_id, effect.effect_id)) == Some(&effect.source_actor_id)
+                        || director.runtime.script_statuses.contains_key(&(actor_id, effect.effect_id, effect.source_actor_id))
                 })
             {
                 removed |= remove_effect_source_and_notify(network, instance, actor_id, effect.effect_id,effect.source_actor_id)

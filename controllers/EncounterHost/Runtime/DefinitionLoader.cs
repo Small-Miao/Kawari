@@ -8,8 +8,12 @@ using System.Text;
 namespace Kawari.Encounters;
 public sealed class DefinitionLoader : IDisposable
 {
+    public sealed class Registration(Type type)
+    {
+        public TimeLineDef Build() => ((ITimeLineDefinition)Activator.CreateInstance(type)!).Build();
+    }
     private readonly AssemblyLoadContext loadContext=new($"Encounter-{Guid.NewGuid():N}",isCollectible:true);
-    public IReadOnlyDictionary<string,ITimeLineDefinition> Definitions { get; }
+    public IReadOnlyDictionary<string,Registration> Definitions { get; }
     public DefinitionLoader(string root)
     {
         var files=Directory.GetFiles(Path.GetFullPath(root),"*.cs",SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
@@ -24,22 +28,18 @@ public sealed class DefinitionLoader : IDisposable
         if(!result.Success)throw new InvalidDataException("C# 定义编译失败，见上方文件及行号");
         stream.Position=0;var assembly=loadContext.LoadFromStream(stream);
         var types=assembly.GetTypes().Where(t=>!t.IsAbstract).ToArray();
-        MechanicSim_Server.Definition.DefinitionRegistry Registry()
+        var definitions=types.Where(t=>typeof(ITimeLineDefinition).IsAssignableFrom(t))
+            .Select(t=>(ITimeLineDefinition)Activator.CreateInstance(t)!).ToArray();
+        var registrations = new Dictionary<string, Registration>(StringComparer.Ordinal);
+        foreach (var definition in definitions)
         {
-            var registry=new MechanicSim_Server.Definition.DefinitionRegistry();
-            foreach(var type in types)
-            {
-                if(type.GetInterfaces().Any(i=>i.FullName=="MechanicSim_Server.Definition.IActionDefinition"))
-                {var action=(MechanicSim_Server.Struct.Action)type.GetMethod("Build")!.Invoke(Activator.CreateInstance(type),null)!;registry.Actions.Add(action.ActionId,action);}
-                if(type.GetInterfaces().Any(i=>i.FullName=="MechanicSim_Server.Definition.IStatusDefinition"))
-                {var status=(MechanicSim_Server.Struct.Status)type.GetMethod("Build")!.Invoke(Activator.CreateInstance(type),null)!;registry.Statuses.Add(status.StatusId,status);}
-            }
-            return registry;
+            var type = definition.GetType();
+            if (string.IsNullOrWhiteSpace(definition.DefinitionId) || !registrations.TryAdd(definition.DefinitionId, new(type)))
+                throw new InvalidDataException($"副本定义 ID 为空或重复 {definition.DefinitionId}（{type.FullName}）");
+            try { _ = new TimelineRunner(definition.Build()); }
+            catch (Exception e) { throw new InvalidDataException($"副本 {definition.DefinitionId}（{type.FullName}）初始化失败", e); }
         }
-        var definitions=types.Where(t=>typeof(ITimeLineDefinition).IsAssignableFrom(t)).Select(t=>(ITimeLineDefinition)Activator.CreateInstance(t)!)
-            .Concat(types.Where(t=>typeof(MechanicSim_Server.Definition.ITimeLineDefinition).IsAssignableFrom(t)).Select(t=>(ITimeLineDefinition)new TimelineAdapter((MechanicSim_Server.Definition.ITimeLineDefinition)Activator.CreateInstance(t)!,Registry))).ToArray();
-        Definitions=definitions.ToDictionary(d=>d.DefinitionId,StringComparer.Ordinal);
-        foreach(var definition in definitions)_=new TimelineRunner(definition.Build());
+        Definitions = registrations;
         if(definitions.Length==0)throw new InvalidDataException("没有注册 ITimeLineDefinition");
         Console.Error.WriteLine($"C# 定义加载成功：{files.Length} 个文件，{definitions.Length} 个时间轴。");
     }
