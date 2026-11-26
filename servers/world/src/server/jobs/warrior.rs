@@ -7,7 +7,7 @@ use super::{
 use crate::{
     StatusEffects, TickEffectKind,
     gamedata::GameData,
-    lua::{BarrierAction, EffectsBuilder, EnmityAction, GaugeAction, TickAction, TickKind},
+    lua::{BarrierAction, EffectsBuilder, GaugeAction, TickAction, TickKind},
     server::{
         action::{
             action_damage_modifiers,
@@ -696,11 +696,6 @@ fn action_effects(action: u32, actor: &NetworkedActor, combo: bool) -> Option<Ef
             true,
         ));
     }
-    if action == 46 {
-        result
-            .enmity_actions
-            .push(EnmityAction::Add { amount: 1000 });
-    }
     Some(result)
 }
 fn blood_defenses(result: &mut EffectsBuilder, amount: u32, on_self: bool) {
@@ -830,7 +825,7 @@ pub(in crate::server) fn retaliate(
         modifiers.apply_base_damage(parameters.calc_physical_damage(55)),
         modifiers.against_target(instance.find_actor(attacker)).roll,
     );
-    let enmity = paladin::enmity_multiplier(actor);
+    let enmity = crate::server::enmity::stance(actor);
     let Some(target) = instance.find_actor_mut(attacker) else {
         return;
     };
@@ -846,8 +841,7 @@ pub(in crate::server) fn retaliate(
     }
     target.apply_damage(amount);
     if let Some(hate) = target.npc_hate_list_mut() {
-        let v = hate.entry(victim).or_default();
-        *v = v.saturating_add(amount.saturating_mul(enmity));
+        crate::server::enmity::add(hate, victim, u64::from(amount) * enmity);
     }
     network.send_in_range_inclusive_instance(
         attacker,
@@ -905,7 +899,7 @@ fn apply_area_action(
     };
     let thrill_bonus = combat_state.warrior.thrill_bonus;
     let mut modifiers = ctx.modifiers;
-    let enmity = paladin::enmity_multiplier(actor);
+    let enmity = crate::server::enmity::stance(actor) * crate::server::enmity::action_multiplier(ctx.action);
     if forced(ctx.action, ctx.statuses) {
         modifiers.roll.force_critical = true;
         modifiers.roll.force_direct_hit = true;
@@ -967,6 +961,7 @@ fn apply_area_action(
             let mut effects = vec![status(1457, 0, 30.0, false), status(2108, 0, 15.0, false)];
             if level >= 76 {
                 let amount = restore(target, parameters.calc_heal_amount(300));
+                crate::server::enmity::healing(instance, ctx.caster, id, amount);
                 effects.push(heal(amount, false));
             }
             r.push(id, effects);
@@ -984,6 +979,7 @@ fn apply_area_action(
                     parameters
                         .calc_heal_amount_with_critical(400, forced(ctx.action, ctx.statuses)),
                 );
+                crate::server::enmity::healing(instance, ctx.caster, id, amount);
                 r.push(id, [heal(amount, false)]);
             }
             return Some(r);
@@ -1042,7 +1038,7 @@ fn apply_area_action(
         target.apply_damage(amount);
         if let Some(hate) = target.npc_hate_list_mut() {
             let v = hate.entry(ctx.caster).or_default();
-            *v = v.saturating_add(amount.saturating_mul(enmity));
+            *v = v.saturating_add(u64::from(amount) * enmity);
         }
         notify_attack_hit(instance, ctx.caster, id, amount);
         let mut effect = damage(amount, DamageType::Slashing);
@@ -1060,12 +1056,16 @@ fn apply_area_action(
             })
             .sum();
         if let Some(actor) = instance.find_actor_mut(ctx.caster) {
-            own.push(heal(restore(actor, base), false));
+            let amount = restore(actor, base);
+            crate::server::enmity::healing(instance, ctx.caster, ctx.caster, amount);
+            own.push(heal(amount, false));
         }
         if let Some(id) = nascent
             && let Some(actor) = instance.find_actor_mut(id)
         {
-            r.push(id, [heal(restore(actor, base), false)]);
+            let amount = restore(actor, base);
+            crate::server::enmity::healing(instance, ctx.caster, id, amount);
+            r.push(id, [heal(amount, false)]);
         }
     }
     if !own.is_empty() {

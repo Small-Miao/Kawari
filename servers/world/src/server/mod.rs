@@ -55,7 +55,7 @@ use kawari::{
     config::{FilesystemConfig, get_config},
     ipc::zone::{
         ActorControlCategory, ActorControlSelf, ClientTriggerCommand, Condition, Conditions,
-        ContentFinderUserAction, DamageType, EnmityList, Hater, HaterList, PlayerEnmity,
+        ContentFinderUserAction, DamageType,
         ServerZoneIpcData, ServerZoneIpcSegment, WarpType, WaymarkPreset, build_cf_pop,
     },
 };
@@ -69,6 +69,7 @@ mod chat;
 pub(crate) mod combat_state;
 mod director;
 mod effect;
+mod enmity;
 mod instance;
 pub(crate) mod jobs;
 mod limit_break;
@@ -116,7 +117,7 @@ fn allocate_hate_slots(current: &HashMap<ObjectId, u8>) -> Vec<u8> {
 
 fn sync_player_hated_by(
     player_actor: &mut NetworkedActor,
-    hated_npcs: &[(ObjectId, u32)],
+    hated_npcs: &[(ObjectId, u8)],
 ) -> (Vec<(ObjectId, u8)>, Vec<ObjectId>) {
     let Some(hated_by) = player_actor.player_hated_by_mut() else {
         return (Vec::new(), Vec::new());
@@ -795,6 +796,9 @@ fn set_character_mode(
         let alive = actor.get_common_spawn().health_points > 0;
         actor.get_common_spawn_mut().mode = mode;
         actor.get_common_spawn_mut().mode_arg = mode_arg;
+        if mode == CharacterMode::Dead {
+            enmity::forget(instance, from_actor_id);
+        }
         if is_player && let Some(director) = &mut instance.director {
             let event = if !was_dead && mode == CharacterMode::Dead { Some("player_died") }
                 else if was_dead && mode != CharacterMode::Dead && alive { Some("player_revived") }
@@ -1013,6 +1017,7 @@ fn process_regen_tick(network: Arc<Mutex<NetworkState>>, instance: &mut Instance
 
             match tick.kind {
                 TickEffectKind::DamageMagic | TickEffectKind::DamagePhysical => {
+                    if matches!(actor, NetworkedActor::Npc { currently_invulnerable: true, .. }) { continue; }
                     hp_delta -= magnitude;
                     // The DoT lives on this actor (`id` = the enemy); credit its enmity to the
                     // caster so sustained DoTs keep the caster on the hate list.
@@ -1085,11 +1090,13 @@ fn process_regen_tick(network: Arc<Mutex<NetworkState>>, instance: &mut Instance
 
     // Apply per-tick DoT enmity (collected above) to each affected enemy's hate list.
     for (enemy_id, caster_id, amount) in dot_enmity {
+        let Some(source) = instance.find_actor(caster_id) else { continue; };
+        if source.get_common_spawn().health_points == 0 { continue; }
+        let amount = u64::from(amount) * enmity::stance(source);
         if let Some(actor) = instance.find_actor_mut(enemy_id)
             && let Some(hate_list) = actor.npc_hate_list_mut()
         {
-            let entry = hate_list.entry(caster_id).or_insert(0);
-            *entry = entry.saturating_add(amount);
+            crate::server::enmity::add(hate_list, caster_id, amount);
         }
     }
 
@@ -1212,14 +1219,13 @@ fn server_logic_tick(
         }
 
         for instance in &mut data.instances {
-            let mut haters = HashMap::new();
             npc_behavior::npc_behavior(
                 network.clone(),
                 lua.clone(),
                 gamedata.clone(),
                 instance,
-                &mut haters,
             );
+            let haters = enmity::collect_haters(instance);
 
             let mut actors_now_gimmick_jumping = Vec::new();
             let mut actors_now_inside_instance_exits = Vec::new();
@@ -1255,11 +1261,11 @@ fn server_logic_tick(
                 // Find the ClientState for this player.
                 let mut network = network.lock();
 
-                let hated_npcs = haters.get(id).cloned().unwrap_or_default();
+                let hated_npcs = haters.get(id).map(Vec::as_slice).unwrap_or_default();
 
                 let (assigned_slots, removed_haters) =
                     if let Some(actor) = instance.find_actor_mut(*id) {
-                        sync_player_hated_by(actor, &hated_npcs)
+                        sync_player_hated_by(actor, hated_npcs)
                     } else {
                         (Vec::new(), Vec::new())
                     };
@@ -1289,103 +1295,7 @@ fn server_logic_tick(
                     network.send_to_by_actor_id(*id, msg, DestinationNetwork::ZoneClients);
                 }
 
-                // The two enmity packets are mirror images (matching Sapphire's sendHateList):
-                //  - HaterList: { actor_id = the NPC, enmity = 0-100 percentage }. The percentage
-                //    drives the aggro-indicator colour — 100% (you're top of its hate list) shows
-                //    the red "you have aggro" state. Sending the raw value (what we did before)
-                //    makes the client read garbage as the percent and mis-colour it (green/orange).
-                //  - EnmityList: { actor_id = the player themselves, enmity = 0-100 percentage }.
-                let player_enmity: Vec<(ObjectId, u32, u32)> = hated_npcs
-                    .iter()
-                    .map(|(npc_id, enmity)| {
-                        let max_enmity = instance
-                            .find_actor(*npc_id)
-                            .and_then(|actor| actor.npc_hate_list())
-                            .and_then(|hate_list| hate_list.values().copied().max())
-                            .unwrap_or(*enmity);
-                        let rate = if max_enmity == 0 {
-                            0
-                        } else {
-                            ((*enmity as f32 / max_enmity as f32) * 100.0).round() as u32
-                        };
-                        (*npc_id, *enmity, rate)
-                    })
-                    .collect();
-
-                // Change detection: only resend the enmity packets when the (npc, rate%) snapshot
-                // differs from what we last sent this player. Without this we'd spam both packets
-                // (including empty ones for players with no haters) every 300ms tick.
-                let mut new_snapshot: Vec<(ObjectId, u8)> = player_enmity
-                    .iter()
-                    .map(|(npc_id, _raw, rate)| (*npc_id, (*rate).min(100) as u8))
-                    .collect();
-                new_snapshot.sort_by_key(|(npc_id, _)| npc_id.0);
-
-                let enmity_changed = match instance.find_actor_mut(*id) {
-                    Some(NetworkedActor::Player {
-                        last_enmity_sent, ..
-                    }) => {
-                        if *last_enmity_sent != new_snapshot {
-                            *last_enmity_sent = new_snapshot;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    _ => true,
-                };
-
-                if enmity_changed {
-                    if !player_enmity.is_empty() {
-                        let mut list: Vec<Hater> = player_enmity
-                            .iter()
-                            .map(|(npc_id, _raw, rate)| Hater {
-                                actor_id: *npc_id,
-                                enmity: (*rate).min(100) as u8,
-                            })
-                            .collect();
-                        list.truncate(32);
-                        let ipc =
-                            ServerZoneIpcSegment::new(ServerZoneIpcData::HaterList(HaterList {
-                                count: list.len() as u8,
-                                list,
-                            }));
-                        network.send_to_by_actor_id(
-                            *id,
-                            FromServer::PacketSegment(ipc, *id),
-                            DestinationNetwork::ZoneClients,
-                        );
-                    } else {
-                        let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::HaterList(
-                            HaterList::default(),
-                        ));
-                        network.send_to_by_actor_id(
-                            *id,
-                            FromServer::PacketSegment(ipc, *id),
-                            DestinationNetwork::ZoneClients,
-                        );
-                    }
-
-                    let mut enmity_list: Vec<PlayerEnmity> = player_enmity
-                        .iter()
-                        .map(|(_npc_id, _raw, rate)| PlayerEnmity {
-                            actor_id: *id,
-                            enmity: (*rate).min(100) as u8,
-                        })
-                        .collect();
-                    enmity_list.truncate(8);
-
-                    let ipc =
-                        ServerZoneIpcSegment::new(ServerZoneIpcData::EnmityList(EnmityList {
-                            count: enmity_list.len() as u8,
-                            list: enmity_list,
-                        }));
-                    network.send_to_by_actor_id(
-                        *id,
-                        FromServer::PacketSegment(ipc, *id),
-                        DestinationNetwork::ZoneClients,
-                    );
-                }
+                enmity::send_lists(instance, &mut network, *id, hated_npcs);
 
                 let Some((handle, state)) = network.get_by_actor_mut(*id) else {
                     continue;

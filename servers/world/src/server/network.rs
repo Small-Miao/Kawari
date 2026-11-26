@@ -106,6 +106,7 @@ impl NetworkState {
             director.runtime.cancel_actor(actor_id);
             director.runtime.controls.remove(&actor_id);
         }
+        super::enmity::forget(instance, actor_id);
         instance.actors.remove(&actor_id);
 
         for (id, (handle, state)) in &mut self.clients {

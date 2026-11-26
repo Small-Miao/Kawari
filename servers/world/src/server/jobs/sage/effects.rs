@@ -612,7 +612,12 @@ pub(super) fn finish_heals(n: &mut NetworkState, i: &mut Instance, owner: Object
         {
             continue;
         }
-        scholar::restore(i, owner, h.target, h.amount);
+        if h.kind == 2605 {
+            // 心关的触发治疗不产生仇恨。
+            i.find_actor_mut(h.target).unwrap().apply_heal(h.amount);
+        } else {
+            scholar::restore(i, owner, h.target, h.amount);
+        }
         if h.kind == 27524 {
             pneuma.push(h.target, [scholar::critical_heal(h.amount, h.critical)]);
         } else {

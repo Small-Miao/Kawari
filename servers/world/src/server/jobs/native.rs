@@ -138,7 +138,7 @@ pub fn damage_area_snapshot(
         return result;
     };
     let parameters = snapshot.unwrap_or(parameters).clone();
-    let enmity = super::paladin::enmity_multiplier(actor);
+    let enmity = crate::server::enmity::stance(actor) * crate::server::enmity::action_multiplier(modifiers.action_id);
     let mut ids = targets(instance, attack.center.0, attack.direction, attack.shape);
     if let Some(primary) = attack.primary {
         ids.sort_by_key(|id| *id != primary);
@@ -174,8 +174,7 @@ pub fn damage_area_snapshot(
         }
         target.apply_damage(amount);
         if let Some(hate) = target.npc_hate_list_mut() {
-            let v = hate.entry(caster).or_default();
-            *v = v.saturating_add(amount.saturating_mul(enmity));
+            crate::server::enmity::add(hate, caster, u64::from(amount) * enmity);
         }
         crate::server::director::notify_attack_hit(instance, caster, id, amount);
         let mut effect = damage(amount, attack.damage_type);

@@ -1444,8 +1444,7 @@ fn execute_summoner_pet_magic_attack(
 
     if let Some(target) = instance.find_actor_mut(target_id) {
         if let Some(hate_list) = target.npc_hate_list_mut() {
-            let entry = hate_list.entry(owner_id).or_insert(0);
-            *entry = entry.saturating_add(damage);
+            crate::server::enmity::add(hate_list, owner_id, u64::from(damage));
         }
 
         target.apply_damage(damage);
@@ -1718,8 +1717,7 @@ pub(crate) fn process_slipstream_lingering_tick(
 
         if let Some(target) = instance.find_actor_mut(target_id) {
             if let Some(hate_list) = target.npc_hate_list_mut() {
-                let entry = hate_list.entry(owner_id).or_insert(0);
-                *entry = entry.saturating_add(damage);
+                crate::server::enmity::add(hate_list, owner_id, u64::from(damage));
             }
 
             target.apply_damage(damage);

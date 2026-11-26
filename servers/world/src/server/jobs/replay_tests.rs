@@ -32,6 +32,230 @@ struct Fixture {
 
 #[tokio::test]
 #[ignore = "需要当前国服客户端 SqPack"]
+async fn cn_enmity_healing_target_switch_and_departure() {
+    use crate::server::{enmity, enmity::collect_haters, process_regen_tick, set_character_mode};
+    use kawari::{common::CharacterMode, ipc::zone::SpawnNpc};
+    let mut f = Fixture::new(24);
+    let enemies = [
+        ObjectId(0x40000131),
+        ObjectId(0x40000132),
+        ObjectId(0x40000133),
+    ];
+    {
+        let mut world = f.world.lock();
+        let i = &mut world.instances[0];
+        for (index, id) in enemies.into_iter().enumerate() {
+            let mut spawn = SpawnNpc::default();
+            spawn.common.health_points = 10000;
+            spawn.common.max_health_points = 10000;
+            i.insert_npc(id, spawn);
+            if index < 2 {
+                i.find_actor_mut(id)
+                    .unwrap()
+                    .npc_hate_list_mut()
+                    .unwrap()
+                    .insert(f.ally, 500);
+            }
+        }
+    }
+    f.act_on(137, f.ally); // 再生在施放时建立交战。
+    {
+        let mut world = f.world.lock();
+        let i = &mut world.instances[0];
+        let hate =
+            |i: &Instance| i.find_actor(enemies[0]).unwrap().npc_hate_list().unwrap()[&f.owner];
+        let initial = hate(i);
+        assert!(initial > 0);
+        process_regen_tick(f.network.clone(), i);
+        assert_eq!(hate(i), initial);
+        let ally = i.find_actor_mut(f.ally).unwrap().get_common_spawn_mut();
+        ally.health_points = ally.max_health_points;
+    }
+    let _ = f.packets().await;
+    let owner = f.owner;
+    let balance = move |i: &Instance, id| {
+        i.find_actor(id)
+            .unwrap()
+            .npc_hate_list()
+            .unwrap()
+            .get(&owner)
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = balance(&f.world.lock().instances[0], enemies[0]);
+    f.act_on(120, f.ally); // 满血目标上的治疗仍有完整治疗效果包。
+    let amount = f
+        .packets()
+        .await
+        .iter()
+        .find_map(|(_, p)| match p {
+            ServerZoneIpcData::ActionEffect1(a) if a.action_id == 120 => {
+                a.effects.iter().find_map(|e| match e.0 {
+                    kawari::ipc::zone::TargetEffectKind::Heal { amount, .. } => Some(amount),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(amount > 0);
+    {
+        let mut world = f.world.lock();
+        let i = &mut world.instances[0];
+        for id in &enemies[..2] {
+            assert_eq!(balance(i, *id), before + u64::from(amount) / 2);
+        }
+        assert_eq!(balance(i, enemies[2]), 0);
+        let mut net = f.network.lock();
+        let haters = collect_haters(i);
+        for id in &enemies[..2] {
+            i.find_actor_mut(f.owner)
+                .unwrap()
+                .get_common_spawn_mut()
+                .target_id
+                .object_id = *id;
+            enmity::send_lists(i, &mut net, f.owner, &haters[&f.owner]);
+            enmity::send_lists(i, &mut net, f.owner, &haters[&f.owner]);
+        }
+        set_character_mode(i, &mut net, f.ally, CharacterMode::Dead, 0);
+        assert!(enemies.iter().all(|id| {
+            !i.find_actor(*id)
+                .unwrap()
+                .npc_hate_list()
+                .unwrap()
+                .contains_key(&f.ally)
+        }));
+        net.remove_actor(i, f.owner);
+        assert!(collect_haters(i).is_empty());
+    }
+    let packets = f.packets().await;
+    assert_eq!(
+        packets
+            .iter()
+            .filter(|(_, p)| matches!(p, ServerZoneIpcData::HaterList(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        packets
+            .iter()
+            .filter(|(_, p)| matches!(p, ServerZoneIpcData::EnmityList(_)))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要当前国服客户端 SqPack"]
+async fn cn_enmity_tank_swaps_and_area_hits_use_combat_results() {
+    use crate::server::{enmity, npc_behavior};
+    use kawari::ipc::zone::SpawnNpc;
+    let enemies = [ObjectId(0x40000111), ObjectId(0x40000112)];
+    for (job, stance, pull, aoe, ranged_factor) in [
+        (19, 28, 24, 7381, 7u64),
+        (21, 48, 46, 41, 7),
+        (32, 3629, 3624, 3621, 5),
+        (37, 16142, 16143, 16141, 5),
+    ] {
+        let mut f = Fixture::new(job);
+        let health = 10_000_000;
+        {
+            let mut world = f.world.lock();
+            let instance = &mut world.instances[0];
+            for id in enemies {
+                let mut spawn = SpawnNpc::default();
+                spawn.common.health_points = health;
+                spawn.common.max_health_points = health;
+                spawn.common.owner_id = ObjectId::default();
+                instance.insert_npc(id, spawn);
+            }
+            if let Some(NetworkedActor::Player { parameters, .. }) =
+                instance.find_actor_mut(f.owner)
+            {
+                parameters.strength = 1000;
+                parameters.physical_damage = 100;
+            }
+        }
+        f.act(stance);
+        f.act_on(pull, enemies[0]);
+        let read = |id| {
+            let world = f.world.lock();
+            let actor = world.instances[0].find_actor(id).unwrap();
+            (
+                actor.get_common_spawn().health_points,
+                actor.npc_hate_list().unwrap().clone(),
+            )
+        };
+        let (hp, before) = read(enemies[0]);
+        assert!(hp < health, "职业 {job} 远程技未命中");
+        assert_eq!(
+            before[&f.owner],
+            u64::from(health - hp) * 10 * ranged_factor
+        );
+        f.act_on(aoe, enemies[0]);
+        for (enemy, previous_hp, previous_hate) in
+            [(enemies[0], hp, before[&f.owner]), (enemies[1], health, 0)]
+        {
+            let (after_hp, table) = read(enemy);
+            assert!(after_hp < previous_hp, "职业 {job} 漏掉群攻目标");
+            assert_eq!(
+                table[&f.owner] - previous_hate,
+                u64::from(previous_hp - after_hp) * 30
+            );
+        }
+        {
+            let mut world = f.world.lock();
+            for id in enemies {
+                let table = world.instances[0]
+                    .find_actor_mut(id)
+                    .unwrap()
+                    .npc_hate_list_mut()
+                    .unwrap();
+                table.insert(f.ally, 1_000_000);
+            }
+        }
+        f.act_on(7533, enemies[0]);
+        let first = read(enemies[0]).1;
+        let second = read(enemies[1]).1;
+        assert!(first[&f.owner] > first[&f.ally] + 1);
+        f.act_on(7537, f.stranger);
+        f.act_on(7537, f.owner);
+        assert_eq!(read(enemies[0]).1, first);
+        f.act_on(7537, f.ally);
+        for (id, old) in enemies.into_iter().zip([first, second]) {
+            let new = read(id).1;
+            let moved = old[&f.owner] / 4;
+            assert_eq!(new[&f.owner], old[&f.owner] - moved);
+            assert_eq!(new[&f.ally], old[&f.ally] + moved);
+        }
+        {
+            let mut world = f.world.lock();
+            let instance = &mut world.instances[0];
+            npc_behavior::npc_behavior(f.network.clone(), f.lua.clone(), f.game.clone(), instance);
+            let target = instance
+                .find_actor(enemies[1])
+                .unwrap()
+                .get_common_spawn()
+                .target_id
+                .object_id;
+            assert_eq!(target, f.ally);
+            instance
+                .find_actor_mut(f.owner)
+                .unwrap()
+                .get_common_spawn_mut()
+                .target_id
+                .object_id = enemies[1];
+            let haters = enmity::collect_haters(instance);
+            enmity::send_lists(instance, &mut f.network.lock(), f.owner, &haters[&f.owner]);
+        }
+        let packets = f.packets().await;
+        assert!(packets.iter().any(|(_, p)| matches!(p, ServerZoneIpcData::EnmityList(list)
+            if list.count == 2 && list.list[0].actor_id == f.ally && list.list[1].actor_id == f.owner)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要当前国服客户端 SqPack"]
 async fn cn_all_raise_jobs_offer_before_accepting_and_restore_recorded_resources() {
     use crate::server::revival;
     use kawari::{common::CharacterMode, ipc::zone::{ClientTriggerCommand, TargetEffectKind}};
@@ -806,7 +1030,6 @@ async fn cn_bell_uses_recorded_model_and_stays_at_ground_position() {
                 f.lua.clone(),
                 f.game.clone(),
                 i,
-                &mut Default::default(),
             );
         }
         match i.find_actor(bell).unwrap() {

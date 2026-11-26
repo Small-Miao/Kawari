@@ -148,8 +148,7 @@ fn detonate(n: &mut NetworkState, i: &mut Instance, owner: ObjectId) {
     }
     a.apply_damage(amount);
     if let Some(hate) = a.npc_hate_list_mut() {
-        let h = hate.entry(owner).or_default();
-        *h = h.saturating_add(amount);
+        crate::server::enmity::add(hate, owner, u64::from(amount));
     }
     crate::server::director::notify_attack_hit(i, owner, w.target, amount);
     n.send_ac_in_range_inclusive_instance(

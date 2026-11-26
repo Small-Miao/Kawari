@@ -205,28 +205,10 @@ pub(in crate::server) fn restore(
     target: ObjectId,
     amount: u32,
 ) {
-    let restored = i.find_actor_mut(target).map_or(0, |a| a.apply_heal(amount));
-    if restored == 0 {
-        return;
-    }
-    let engaged: Vec<_> = i
-        .actors
-        .iter()
-        .filter_map(|(id, a)| {
-            a.npc_hate_list()
-                .is_some_and(|h| h.contains_key(&target))
-                .then_some(*id)
-        })
-        .collect();
-    let each = (restored / 2) / (engaged.len().max(1) as u32);
-    for id in engaged {
-        if let Some(h) = i
-            .find_actor_mut(id)
-            .and_then(NetworkedActor::npc_hate_list_mut)
-        {
-            let v = h.entry(source).or_default();
-            *v = v.saturating_add(each);
-        }
+    if let Some(actor) = i.find_actor_mut(target)
+        && actor.get_common_spawn().health_points > 0 {
+        actor.apply_heal(amount);
+        crate::server::enmity::healing(i, source, target, amount);
     }
 }
 fn heal_profile(id: u32, l: u8) -> Option<(u32, u32, bool)> {

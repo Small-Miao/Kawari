@@ -720,42 +720,8 @@ pub(crate) fn fan_out_aoe_heal(
         let Some(actor) = instance.find_actor_mut(member_id) else {
             continue;
         };
-        let amount_healed = actor.apply_heal(amount);
-
-        // Healing generates enmity for the caster, split across enemies engaged with the target.
-        if amount_healed > 0 {
-            let engaged: Vec<ObjectId> = instance
-                .actors
-                .iter()
-                .filter_map(|(id, actor)| match actor {
-                    NetworkedActor::Npc {
-                        hate_list,
-                        state,
-                        spawn,
-                        ..
-                    } if *state != NpcState::Dead
-                        && spawn.common.health_points > 0
-                        && hate_list.contains_key(&member_id) =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !engaged.is_empty() {
-                let total = (amount_healed as f32 * 0.5).round() as u32;
-                let each = (total / engaged.len() as u32).max(1);
-                for npc_id in engaged {
-                    if let Some(actor) = instance.find_actor_mut(npc_id)
-                        && let Some(hate_list) = actor.npc_hate_list_mut()
-                    {
-                        let entry = hate_list.entry(from_actor_id).or_insert(0);
-                        *entry = entry.saturating_add(each);
-                    }
-                }
-            }
-        }
-        // 满血仍需发送治疗演出；仇恨只按实际恢复量计算。
+        actor.apply_heal(amount);
+        crate::server::enmity::healing(instance, from_actor_id, member_id, amount);
         healed.push((member_id, amount));
     }
 

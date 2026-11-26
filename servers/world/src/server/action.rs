@@ -46,11 +46,6 @@ use kawari::{
     },
 };
 
-/// Fraction of healing done that is converted into enmity, then split across every enemy
-/// engaged with the heal target. Roughly matches retail, where healing generates about half
-/// its value in enmity.
-const HEAL_ENMITY_MODIFIER: f32 = 0.5;
-
 const STATUS_FEINT: u16 = 1195;
 const STATUS_ADDLE: u16 = 1203;
 const STATUS_SWIFTCAST: u16 = 167;
@@ -144,6 +139,7 @@ pub(crate) struct ActionDamageModifiers {
     embolden:bool,
     arcane_circle:bool,
     pub(in crate::server) source_actor_id:Option<ObjectId>,
+    pub(in crate::server) action_id: u32,
     deaths_design:bool,
     starry_muse: bool,
     surging_tempest: bool,
@@ -1113,6 +1109,13 @@ fn valid_job_target(
     caster: ObjectId,
     requested_target: ObjectId,
 ) -> bool {
+    if matches!(action, 7533 | 7537) && !(paladin::is_paladin(class_job) || warrior::is_warrior(class_job) || matches!(class_job, 32 | 37)) {
+        return false;
+    }
+    if action == 7533 {
+        return matches!(instance.find_actor(requested_target), Some(NetworkedActor::Npc {spawn, targetable: true, ..})
+            if spawn.common.health_points > 0 && !spawn.common.owner_id.is_valid());
+    }
     if super::revival::is_raise(action) {
         return super::revival::valid_target(instance, caster, requested_target, action);
     }
@@ -1146,7 +1149,7 @@ fn valid_job_target(
         }
     }
     let is_astrologian = class_job == astrologian::CLASSJOB_ASTROLOGIAN;
-    if !(is_astrologian && astrologian::party_target_only(action)
+    if !(action == 7537 || is_astrologian && astrologian::party_target_only(action)
         || paladin::is_paladin(class_job) && paladin::party_target_only(action)
         || warrior::is_warrior(class_job) && action == 16464
         || class_job==32 && matches!(action,7393|25754)
@@ -1842,6 +1845,7 @@ pub fn execute_action(
             (0, 0)
         };
         // Captured inside the data block below, used by the AoE fan-out further down.
+        let damage_enmity: u64;
         let aoe_base_damage: u32;
         let aoe_damage_type: DamageType;
         let aoe_radius: f32;
@@ -1968,6 +1972,7 @@ pub fn execute_action(
                     from_actor_id,
                     &lua_player.base_parameters,
                     area::AreaDamage {
+                        action: resolved_request.action_id,
                         potency,
                         falloff: 0,
                         radius,
@@ -2156,9 +2161,11 @@ pub fn execute_action(
                 });
             source_damage_modifiers = action_damage_modifiers(instance.find_actor(from_actor_id));
             source_damage_modifiers.source_actor_id=Some(from_actor_id);
+            source_damage_modifiers.action_id = resolved_request.action_id;
             let enmity_multiplier = instance
                 .find_actor(from_actor_id)
-                .map_or(1, paladin::enmity_multiplier);
+                .map_or(1, super::enmity::stance);
+            damage_enmity = enmity_multiplier * super::enmity::action_multiplier(resolved_request.action_id);
             // BLM elemental stance multiplier (AF boosts fire / weakens ice, UI weakens fire;
             // also rolls Scathe's 20% double damage).
             if black_mage::is_black_mage(class_job)
@@ -2208,8 +2215,7 @@ pub fn execute_action(
                             instance.find_actor_mut(resolved_request.target.object_id)
                             && let Some(hate_list) = actor.npc_hate_list_mut()
                         {
-                            let entry = hate_list.entry(from_actor_id).or_insert(0);
-                            *entry = entry.saturating_add(amount.saturating_mul(enmity_multiplier));
+                            super::enmity::add(hate_list, from_actor_id, u64::from(*amount) * damage_enmity);
                         }
 
                         let Some(actor) =
@@ -2264,48 +2270,10 @@ pub fn execute_action(
                         );
                         *amount = ((*amount as f64) * heal_multiplier) as u32;
 
-                        // Actually restore the target's HP, clamped to their maximum.
                         if let Some(actor) = instance.find_actor_mut(heal_target) {
-                            let common_spawn = actor.get_common_spawn_mut();
-                            if common_spawn.health_points == 0 {
-                                *amount = 0;
-                            }
+                            if actor.get_common_spawn().health_points == 0 { *amount = 0; }
                             actor.apply_heal(*amount);
-                        }
-
-                        // Healing generates enmity for the *healer*, split across every enemy
-                        // currently engaged with the heal target. No engaged enemies means no
-                        // enmity, so out-of-combat healing never pulls anything.
-                        let engaged: Vec<ObjectId> = instance
-                            .actors
-                            .iter()
-                            .filter_map(|(id, actor)| match actor {
-                                NetworkedActor::Npc {
-                                    hate_list,
-                                    state,
-                                    spawn,
-                                    ..
-                                } if *state != NpcState::Dead
-                                    && spawn.common.health_points > 0
-                                    && hate_list.contains_key(&heal_target) =>
-                                {
-                                    Some(*id)
-                                }
-                                _ => None,
-                            })
-                            .collect();
-
-                        if !engaged.is_empty() {
-                            let total = (*amount as f32 * HEAL_ENMITY_MODIFIER).round() as u32;
-                            let each = (total / engaged.len() as u32).max(1);
-                            for npc_id in engaged {
-                                if let Some(actor) = instance.find_actor_mut(npc_id)
-                                    && let Some(hate_list) = actor.npc_hate_list_mut()
-                                {
-                                    let entry = hate_list.entry(from_actor_id).or_insert(0);
-                                    *entry = entry.saturating_add(each);
-                                }
-                            }
+                            super::enmity::healing(instance, from_actor_id, heal_target, *amount);
                         }
                     }
                     TargetEffectKind::MpGain { params, amount } => {
@@ -2490,8 +2458,7 @@ pub fn execute_action(
                             instance.find_actor_mut(resolved_request.target.object_id)
                             && let Some(hate_list) = actor.npc_hate_list_mut()
                         {
-                            let entry = hate_list.entry(from_actor_id).or_insert(0);
-                            *entry = entry.saturating_add(*amount);
+                            crate::server::enmity::add(hate_list, from_actor_id, u64::from(*amount) * enmity_multiplier);
                         }
                     }
                     EnmityAction::Provoke => {
@@ -2499,35 +2466,17 @@ pub fn execute_action(
                             instance.find_actor_mut(resolved_request.target.object_id)
                             && let Some(hate_list) = actor.npc_hate_list_mut()
                         {
-                            let highest = hate_list.values().copied().max().unwrap_or(0);
-                            hate_list.insert(from_actor_id, highest.saturating_add(1));
+                            let bonus = lua_player.base_parameters.calc_physical_damage(super::enmity::PROVOKE_POTENCY);
+                            super::enmity::provoke(hate_list, from_actor_id, u64::from(bonus) * enmity_multiplier);
                         }
                     }
                     EnmityAction::Transfer { percent } => {
-                        // Shirk: copy a fraction of the caster's enmity onto the target on
-                        // every enemy engaged with the caster. The caster keeps their enmity.
-                        let transfer_target = resolved_request.target.object_id;
-                        let percent = (*percent).min(100);
-                        let sources: Vec<(ObjectId, u32)> = instance
-                            .actors
-                            .iter()
-                            .filter_map(|(id, actor)| match actor {
-                                NetworkedActor::Npc { hate_list, .. } => {
-                                    hate_list.get(&from_actor_id).map(|hate| (*id, *hate))
+                        let target = resolved_request.target.object_id;
+                        if valid_job_target(class_job, 7537, instance, &network.lock(), from_actor_id, target) {
+                            for actor in instance.actors.values_mut() {
+                                if let Some(table) = actor.npc_hate_list_mut() {
+                                    super::enmity::transfer(table, from_actor_id, target, *percent);
                                 }
-                                _ => None,
-                            })
-                            .collect();
-                        for (npc_id, source_hate) in sources {
-                            let transferred = ((source_hate as u64 * percent as u64) / 100) as u32;
-                            if transferred == 0 {
-                                continue;
-                            }
-                            if let Some(actor) = instance.find_actor_mut(npc_id)
-                                && let Some(hate_list) = actor.npc_hate_list_mut()
-                            {
-                                let entry = hate_list.entry(transfer_target).or_insert(0);
-                                *entry = entry.saturating_add(transferred);
                             }
                         }
                     }
@@ -2633,27 +2582,6 @@ pub fn execute_action(
                     );
                 }
 
-                // A damaging DoT must generate enmity the moment it's applied, exactly like a direct
-                // hit — otherwise opening on an unaware enemy with a DoT (e.g. SCH Biolysis) would
-                // never put the caster in its hate list, and the enemy would never aggro. Use one
-                // tick's worth of damage (resolved from the caster's stats) as the initial enmity.
-                // HoTs (on_self) and any non-NPC target are skipped.
-                if !tick_action.on_self {
-                    let initial_enmity = match tick_action.kind {
-                        TickKind::DamageMagic | TickKind::DamagePhysical => {
-                            damage_snapshot.map(|snapshot| snapshot.base_amount)
-                        }
-                        TickKind::Heal => None,
-                        TickKind::RestoreMp => None,
-                    };
-                    if let Some(amount) = initial_enmity
-                        && let Some(actor) = instance.find_actor_mut(tick_target)
-                        && let Some(hate_list) = actor.npc_hate_list_mut()
-                    {
-                        let entry = hate_list.entry(from_actor_id).or_insert(0);
-                        *entry = entry.saturating_add(amount as u32);
-                    }
-                }
             }
 
             // The action's LoseEffect statuses that the caster really holds, sampled BEFORE the
@@ -3069,6 +2997,10 @@ pub fn execute_action(
                     }
 
                     for target_id in secondaries {
+                        if matches!(instance.find_actor(target_id), Some(NetworkedActor::Npc {currently_invulnerable: true, ..})) {
+                            secondary_targets.push((ObjectTypeId {object_id: target_id, ..Default::default()}, TargetEffect(TargetEffectKind::Invincible {})));
+                            continue;
+                        }
                         let falloff_base =
                             aoe_secondary_falloff_base(resolved_request.action_id, aoe_base_damage);
                         let base_amount = source_damage_modifiers.apply_base_damage(falloff_base);
@@ -3084,14 +3016,7 @@ pub fn execute_action(
                         if let Some(actor) = instance.find_actor_mut(target_id)
                             && let Some(hate_list) = actor.npc_hate_list_mut()
                         {
-                            let entry = hate_list.entry(from_actor_id).or_insert(0);
-                            *entry = entry.saturating_add(rolled.saturating_mul(
-                                if lua_player.status_effects.get(paladin::IRON_WILL).is_some() {
-                                    10
-                                } else {
-                                    1
-                                },
-                            ));
+                            super::enmity::add(hate_list, from_actor_id, u64::from(rolled) * damage_enmity);
                         }
 
                         if let Some(actor) = instance.find_actor_mut(target_id) {
@@ -3316,6 +3241,15 @@ pub fn execute_action(
                     statuses: &lua_player.status_effects, effects: &effects,
                     modifiers:source_damage_modifiers,
                 })));
+            if resolved_request.action_type == ActionType::Action && effects_builder.enmity_actions.is_empty() {
+                let single = [(resolved_request.target, effects)];
+                let rows = job_area.as_ref().map_or(single.as_slice(), |result| result.targets.as_slice());
+                let recipients = effects_builder.status_grants.iter().map(|s| s.recipient)
+                    .chain(effects_builder.tick_actions.iter().map(|tick|
+                        if tick.on_self { from_actor_id } else { resolved_request.target.object_id }));
+                super::enmity::status_action(instance, from_actor_id, lua_player.base_parameters.calc_physical_damage(super::enmity::STATUS_POTENCY),
+                    rows.iter().map(|(target, row)| (target.object_id, row)), recipients);
+            }
             let mut action_hit=effects.iter().any(|e|matches!(e.0,TargetEffectKind::Damage{..}));
             let direct_effects:Vec<_>=if let Some(result)=job_area.as_ref(){
                 result.targets.iter().flat_map(|(_,es)|es.iter().copied()).collect()

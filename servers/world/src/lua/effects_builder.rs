@@ -23,11 +23,9 @@ pub struct StatusGrant {
 pub enum EnmityAction {
     /// Add a flat amount of enmity for the caster on the action's (hostile) target.
     Add { amount: u32 },
-    /// Provoke: set the caster's enmity on the target to its current highest value plus one,
-    /// putting the caster at the top of that target's hate list.
+    /// 挑衅在榜首的基础上增加与施放者属性、坦姿相关的仇恨。
     Provoke,
-    /// Shirk-like transfer: give the action's target `percent`% of the caster's current enmity
-    /// on every enemy engaged with the caster. The caster keeps their own enmity.
+    /// 按敌人逐张转移施放者的一部分仇恨给队友。
     Transfer { percent: u32 },
 }
 

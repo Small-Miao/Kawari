@@ -1778,7 +1778,7 @@ pub fn handle_zone_messages(
                 combo_sequence,
                 hated_by,
                 // Reset on zone change — no enmity carries into the new instance.
-                last_enmity_sent: Vec::new(),
+                last_enmity_sent: Default::default(),
             };
 
             // Now that the player actor exists at its new position, restore their pet beside them —

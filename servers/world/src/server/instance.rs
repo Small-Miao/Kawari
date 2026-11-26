@@ -410,7 +410,7 @@ impl Instance {
                 last_combo_action: 0,
                 combo_sequence: 0,
                 hated_by: HashMap::new(),
-                last_enmity_sent: Vec::new(),
+                last_enmity_sent: Default::default(),
             },
         );
     }

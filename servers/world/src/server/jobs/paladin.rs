@@ -436,17 +436,6 @@ pub(in crate::server) fn outgoing_multiplier(actor: &NetworkedActor) -> f64 {
     [1193,860].into_iter().fold(1.0,|m,id|m*if actor.status_effects().is_some_and(|s|s.get(id).is_some()){0.9}else{1.0})
 }
 
-pub(in crate::server) fn enmity_multiplier(actor: &NetworkedActor) -> u32 {
-    if actor
-        .status_effects()
-        .is_some_and(|s| [IRON_WILL, 91, 743, 1833].into_iter().any(|id| s.get(id).is_some()))
-    {
-        10
-    } else {
-        1
-    }
-}
-
 fn status(id: u16, param: u16, duration: f32, self_target: bool) -> TargetEffect {
     TargetEffect(if self_target {
         TargetEffectKind::GainEffectSelf {
@@ -621,9 +610,7 @@ pub(in crate::server) fn action_effects(
             }
         }
         16 | 7540 => effects.push(status(2, 0, if action == 16 { 6.0 } else { 5.0 }, false)),
-        24 => builder
-            .enmity_actions
-            .push(EnmityAction::Add { amount: 1000 }),
+        24 => {}
         29 | 25747 => {
             if level >= 58 {
                 effects.push(mp(500));
@@ -800,6 +787,7 @@ pub(in crate::server) fn apply_area_action(
                     * white_mage::incoming_heal_multiplier(Some(actor)))
                     as u32;
                 actor.apply_heal(amount);
+                crate::server::enmity::healing(instance, caster, id, amount);
                 effects.push(heal(amount, false));
             }
             result.push(id, effects);
@@ -837,6 +825,7 @@ pub(in crate::server) fn apply_area_action(
         caster,
         &parameters,
         AreaDamage {
+            action,
             potency,
             falloff: 0,
             radius: 5.0,
@@ -957,7 +946,7 @@ pub(in crate::server) fn refresh_auto_attacks(network: &mut NetworkState, instan
             actual_delay,
             amount,
             kind,
-            enmity_multiplier(actor),
+            crate::server::enmity::stance(actor),
         ));
     }
     for (source, target, delay, amount, kind, enmity) in ready {
@@ -970,8 +959,7 @@ pub(in crate::server) fn refresh_auto_attacks(network: &mut NetworkState, instan
         }
         enemy.apply_damage(amount);
         if let Some(hate) = enemy.npc_hate_list_mut() {
-            let total = hate.entry(source).or_default();
-            *total = total.saturating_add(amount.saturating_mul(enmity));
+            crate::server::enmity::add(hate, source, u64::from(amount) * enmity);
         }
         notify_attack_hit(instance, source, target, amount);
         let Some(NetworkedActor::Player {

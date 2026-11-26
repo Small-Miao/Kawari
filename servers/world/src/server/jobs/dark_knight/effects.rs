@@ -219,9 +219,6 @@ pub(super) fn effects(
         r.effects
             .push(heal(parameters.calc_heal_amount(1500), true));
     }
-    if id == 3624 {
-        r.enmity_actions.push(EnmityAction::Add { amount: 10000 });
-    }
     Some(r)
 }
 
@@ -319,6 +316,7 @@ pub(super) fn area(
         instance
             .find_actor_mut(ctx.caster)?
             .apply_heal(amount as u32);
+        crate::server::enmity::healing(instance, ctx.caster, ctx.caster, amount as u32);
         self_effects.push(heal(amount as u32, true));
     }
     if !self_effects.is_empty() {

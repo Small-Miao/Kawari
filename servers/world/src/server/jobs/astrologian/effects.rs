@@ -542,19 +542,16 @@ fn detonate_earthly_star(
     let mut result = AreaResult::new(star.center);
     for recipient in party_in_range(network, instance, owner, star.center.0, 20.0) {
         let actor = instance.find_actor_mut(recipient).unwrap();
-        result.push(
-            recipient,
-            [heal(apply_heal(
-                actor,
-                parameters.calc_heal_amount(cure_potency),
-            ))],
-        );
+        let amount = apply_heal(actor, parameters.calc_heal_amount(cure_potency));
+        crate::server::enmity::healing(instance, owner, recipient, amount);
+        result.push(recipient, [heal(amount)]);
     }
     result.apply_damage(
         instance,
         owner,
         &parameters,
         AreaDamage {
+            action,
             potency,
             falloff: 0,
             radius: 20.0,
@@ -973,6 +970,11 @@ pub(in crate::server) fn apply_support_action(
                 }
                 _ => {}
             }
+            for effect in &effects {
+                if let TargetEffectKind::Heal {amount, ..} = effect.0 {
+                    crate::server::enmity::healing(instance, caster, id, amount);
+                }
+            }
             if !effects.is_empty() {
                 result.push(id, effects);
             }
@@ -989,6 +991,7 @@ pub(in crate::server) fn apply_support_action(
             caster,
             &parameters,
             AreaDamage {
+                action,
                 potency: 400,
                 falloff: 0,
                 radius,
@@ -1000,6 +1003,7 @@ pub(in crate::server) fn apply_support_action(
             caster,
             &parameters,
             AreaDamage {
+                action,
                 potency: 270,
                 falloff: 40,
                 radius,
@@ -1081,6 +1085,7 @@ pub(in crate::server) fn refresh_delayed_actions(
             continue;
         };
         let amount = apply_heal(actor, pending.amount());
+        crate::server::enmity::healing(instance, pending.source, id, amount);
         white_mage::send_hp_mp(network, instance, id);
         send_effects_list_with(network, instance, id);
         if amount > 0 {

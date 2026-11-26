@@ -27,7 +27,7 @@ since the owner cringes at the mere mention of `AI`.
 ## 主要功能
 - [x] 基础数值计算 / 等级同步
 - [x] 更完善的Buff系统
-- [x] 仇恨值计算 （简化版，预期之内）
+- [x] PvE 仇恨结算，支持四坦群拉、挑衅与退避、治疗分摊和选中敌人的队内排名。
 - [x] HoT / DoT
 - [ ] 极限技条（累积与释放）
 - [x] 职业循环

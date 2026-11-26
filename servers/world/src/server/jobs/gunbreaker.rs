@@ -617,7 +617,7 @@ fn effects(
     if id == 36937 {
         r.effects.push(lose(3840, true));
     }
-    if matches!(id, 16143 | 36934) {
+    if id == 36934 {
         r.enmity_actions.push(EnmityAction::Add { amount: 10000 });
     }
     let _ = t;
@@ -819,6 +819,7 @@ pub(in crate::server) fn tick_support(n: &mut NetworkState, i: &mut Instance, id
         status_effects.remove(2685);
         let amount = (base as f64 * white_mage::incoming_heal_multiplier(Some(a))) as u32;
         a.apply_heal(amount);
+        crate::server::enmity::healing(i, source, id, amount);
         n.send_ac_in_range_inclusive_instance(
             i,
             id,

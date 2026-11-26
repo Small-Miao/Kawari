@@ -48,7 +48,6 @@ pub fn npc_behavior(
     lua: Arc<Mutex<KawariLua>>,
     gamedata: Arc<Mutex<GameData>>,
     instance: &mut Instance,
-    haters: &mut HashMap<ObjectId, Vec<(ObjectId, u32)>>,
 ) {
     if instance.enemy_ai_disabled {
         return;
@@ -267,7 +266,7 @@ pub fn npc_behavior(
                     .filter(|(actor_id, hate)| {
                         **hate > 0 && enemies.iter().any(|(id, _, _)| id == *actor_id)
                     })
-                    .max_by_key(|(_, hate)| *hate)
+                    .min_by_key(|(id, hate)| super::enmity::rank(**id, **hate, *current_target))
                     .map(|(actor_id, _)| *actor_id);
 
                 if highest_hater != *current_target {
@@ -339,7 +338,8 @@ pub fn npc_behavior(
                 let can_take_action; // FIXME: this is kind of stupid because enemies can do ranged attacks, etc.
                 if let Some(current_target) = current_target {
                     // Check if the enemy is still valid
-                    reset_target = !enemies.iter().any(|(id, _, _)| *id == *current_target);
+                    reset_target = !enemies.iter().any(|(id, _, _)| *id == *current_target)
+                        || (*state == NpcState::Hate && !hate_list.contains_key(current_target));
 
                     if !reset_target && target_actor_pos.contains_key(current_target) {
                         let target_pos = target_actor_pos[current_target];
@@ -462,7 +462,7 @@ pub fn npc_behavior(
                         .filter(|(actor_id, hate)| {
                             **hate > 0 && enemies.iter().any(|(id, _, _)| id == *actor_id)
                         })
-                        .max_by_key(|(_, hate)| *hate)
+                        .min_by_key(|(id, hate)| super::enmity::rank(**id, **hate, *current_target))
                         .map(|(actor_id, _)| *actor_id)
                     {
                         *current_target = Some(next_target);
@@ -470,6 +470,18 @@ pub fn npc_behavior(
                         spawn.common.target_id.object_id = next_target;
                         newly_acquired_targets.push(*id);
                     } else {
+                        if *state == NpcState::Hate {
+                            hate_list.clear();
+                            current_path.clear();
+                            *current_path_lerp = 0.0;
+                            *last_position = None;
+                            spawn.common.position = Position(*spawn_position);
+                            spawn.common.health_points = spawn.common.max_health_points;
+                            spawn.common.combat_tagger_id = ObjectTypeId::default();
+                            spawn.common.combat_tag_type = 0;
+                            spawn.character_data_flags.remove(CharacterDataFlag::IN_COMBAT);
+                            leashed.push((*id, Position(*spawn_position)));
+                        }
                         *current_target = None;
                         *state = NpcState::natural_state_of(spawn);
                         spawn.common.target_id = ObjectTypeId::default();
@@ -697,10 +709,10 @@ pub fn npc_behavior(
                         **hate > 0
                             && enemies.iter().any(|(eid, pos, _)| {
                                 eid == *actor_id
-                                    && Vec3::distance(pos.0, npc_pos) <= ENEMY_LEASH_RANGE
+                                    && (boss_ids.contains(id) || Vec3::distance(pos.0, npc_pos) <= ENEMY_LEASH_RANGE)
                             })
                     })
-                    .max_by_key(|(_, hate)| *hate)
+                    .min_by_key(|(id, hate)| super::enmity::rank(**id, **hate, *current_target))
                     .map(|(actor_id, _)| *actor_id);
 
                 match highest_hater {
@@ -841,30 +853,6 @@ pub fn npc_behavior(
                 ),
                 DestinationNetwork::ZoneClients,
             );
-        }
-    }
-
-    // Publish every living NPC's hate to the actors on its list, so attackers always see their
-    // enmity / hater list. Deliberately outside the navmesh block above: pathfinding needs a
-    // navmesh, but reading hate to build the enmity list does not — so a striking dummy spawned in
-    // a navmesh-less zone (cities, test areas) still shows enmity. Also independent of AI state: a
-    // dummy records hate but never enters the Hate/chase state. `haters` is rebuilt fresh each tick.
-    for (id, actor) in &instance.actors {
-        if let NetworkedActor::Npc {
-            state, hate_list, ..
-        } = actor
-            && *state != NpcState::Dead
-        {
-            for (hated_actor_id, enmity) in hate_list {
-                if *enmity == 0 {
-                    continue;
-                }
-
-                haters
-                    .entry(*hated_actor_id)
-                    .or_default()
-                    .push((*id, *enmity));
-            }
         }
     }
 }

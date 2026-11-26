@@ -2458,7 +2458,7 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
                 class_job: spawn.common.class_job,
                 target: spawn.common.target_id.object_id,
             }),
-            NetworkedActor::Npc { spawn, visible, targetable, .. } => Some(ActorSnapshot {
+            NetworkedActor::Npc { spawn, visible, targetable, navmesh_target, .. } => Some(ActorSnapshot {
                 visible: *visible, targetable: *targetable,
                 enmity: {
                     let mut values: Vec<_> = actor
@@ -2466,7 +2466,8 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
                         .into_iter()
                         .flat_map(|h| h.iter())
                         .collect();
-                    values.sort_by_key(|(id, value)| (std::cmp::Reverse(**value), id.0));
+                    values.retain(|(_, value)| **value > 0);
+                    values.sort_by_key(|(id, value)| super::enmity::rank(**id, **value, *navmesh_target));
                     values.into_iter().map(|(id, _)| *id).collect()
                 },
                 id: *id,
@@ -2481,7 +2482,8 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
                     .npc_hate_list()
                     .and_then(|h| {
                         h.iter()
-                            .max_by_key(|(id, value)| (**value, std::cmp::Reverse(id.0)))
+                            .filter(|(_, value)| **value > 0)
+                            .min_by_key(|(id, value)| super::enmity::rank(**id, **value, *navmesh_target))
                             .map(|(id, _)| *id)
                     })
                     .unwrap_or_default(),
@@ -3992,12 +3994,10 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         }
         super::jobs::warrior::retaliate(&mut network.lock(),instance,aoe.source_id,*target_id,damage_type,damage);
 
-        // Give the source enmity for the hit, so it keeps aggro through mechanic damage.
-        if let Some(source) = instance.find_actor_mut(aoe.source_id)
-            && let Some(hate_list) = source.npc_hate_list_mut()
-        {
-            let entry = hate_list.entry(*target_id).or_insert(0);
-            *entry = entry.saturating_add(aoe.damage.max(1));
+        // 敌方机制命中可建立交战；受到伤害不会增加玩家造成的仇恨。
+        if instance.find_actor(*target_id).is_some_and(|a| a.get_common_spawn().health_points > 0)
+            && let Some(table) = instance.find_actor_mut(aoe.source_id).and_then(NetworkedActor::npc_hate_list_mut) {
+            table.entry(*target_id).or_insert(1);
         }
 
         targets.push((

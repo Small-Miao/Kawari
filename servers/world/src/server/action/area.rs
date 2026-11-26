@@ -22,6 +22,7 @@ pub(in crate::server) struct AreaResult {
 }
 
 pub(in crate::server) struct AreaDamage {
+    pub action: u32,
     pub potency: u32,
     pub falloff: u32,
     pub radius: f32,
@@ -71,7 +72,7 @@ impl AreaResult {
     ) {
         let source = instance.find_actor(caster);
         let modifiers = action_damage_modifiers(source);
-        let enmity = source.map_or(1, crate::server::jobs::paladin::enmity_multiplier);
+        let enmity = source.map_or(1, crate::server::enmity::stance) * crate::server::enmity::action_multiplier(profile.action);
         let capacity = target_limit
             .min(MAX_AOE_TARGETS)
             .saturating_sub(self.targets.len());
@@ -105,8 +106,7 @@ impl AreaResult {
             }
             actor.apply_damage(amount);
             if let Some(hate) = actor.npc_hate_list_mut() {
-                let total = hate.entry(caster).or_default();
-                *total = total.saturating_add(amount.saturating_mul(enmity));
+                crate::server::enmity::add(hate, caster, u64::from(amount) * enmity);
             }
             notify_attack_hit(instance, caster, id, amount);
             self.push(

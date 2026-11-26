@@ -7,6 +7,7 @@ core/src/doc_*.md
 # Agent working artifacts (local only, never commit)
 PLAN.md
 /helloagents/**/*.md
+/helloagents/history/
 .agent-memory/
 *.log
 

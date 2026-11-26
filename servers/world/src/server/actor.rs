@@ -66,9 +66,8 @@ pub enum NetworkedActor {
         combo_sequence: u8,
         /// BNpcs currently tracking this player, mapped to the hate slot shown by the client.
         hated_by: HashMap<ObjectId, u8>,
-        /// Last enmity snapshot sent to this player as a sorted `(npc_id, rate%)` list. Used to
-        /// suppress redundant HaterList/EnmityList packets when nothing changed since last tick.
-        last_enmity_sent: Vec<(ObjectId, u8)>,
+        /// 上次发给此玩家的敌人列表及选中敌人的队内排名。
+        last_enmity_sent: super::enmity::Snapshot,
     },
     Npc {
         state: NpcState,
@@ -83,7 +82,7 @@ pub enum NetworkedActor {
         /// In half-seconds (the current server logic tick.)
         timeline_position: i64,
         /// Persistent hate values keyed by actor id.
-        hate_list: HashMap<ObjectId, u32>,
+        hate_list: super::enmity::HateList,
         /// Whether this NPC is currently invulnerable to all attacks.
         currently_invulnerable: bool,
         /// When true, the NPC's behavior (chase + auto-attack/abilities) is paused — used while a
@@ -320,14 +319,14 @@ impl NetworkedActor {
         restored
     }
 
-    pub fn npc_hate_list(&self) -> Option<&HashMap<ObjectId, u32>> {
+    pub fn npc_hate_list(&self) -> Option<&super::enmity::HateList> {
         match self {
             NetworkedActor::Npc { hate_list, .. } => Some(hate_list),
             _ => None,
         }
     }
 
-    pub fn npc_hate_list_mut(&mut self) -> Option<&mut HashMap<ObjectId, u32>> {
+    pub fn npc_hate_list_mut(&mut self) -> Option<&mut super::enmity::HateList> {
         match self {
             NetworkedActor::Npc { hate_list, .. } => Some(hate_list),
             _ => None,

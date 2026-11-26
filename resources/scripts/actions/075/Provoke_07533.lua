@@ -1,5 +1,4 @@
--- Provoke: puts the caster at the top of the target's hate list (highest enmity + 1).
--- This is a pure enmity action with no damage.
+-- 挑衅的额外仇恨由世界服按施放者属性和坦姿结算。
 
 function doAction(player, in_combo)
     effects = EffectsBuilder()
