@@ -132,6 +132,7 @@ pub(crate) struct ActionDamageModifiers {
     fight_or_flight: bool,
     reprisal: bool,
     dismantle: bool,
+    damage_down_percent: u16,
     riddle_fire: bool,
     brotherhood: bool,
     dancer_standard:u16,
@@ -144,6 +145,7 @@ pub(crate) struct ActionDamageModifiers {
     starry_muse: bool,
     surging_tempest: bool,
     pub(in crate::server) job_damage_percent: u32,
+    encounter_multiplier: Option<f64>,
 }
 
 impl ActionDamageModifiers {
@@ -156,6 +158,14 @@ impl ActionDamageModifiers {
         self
     }
     pub(crate) fn apply_base_damage(self, amount: u32) -> u32 {
+        self.apply_encounter_damage(self.snapshot_base_damage(amount))
+    }
+
+    pub(super) fn apply_encounter_damage(self, amount: u32) -> u32 {
+        (f64::from(amount) * self.encounter_multiplier.unwrap_or(1.0)).floor() as u32
+    }
+
+    pub(super) fn snapshot_base_damage(self, amount: u32) -> u32 {
         let mut amount = amount;
         if self.raging_strikes {
             amount = apply_damage_percent(amount, 115);
@@ -186,6 +196,9 @@ impl ActionDamageModifiers {
             amount = apply_damage_percent(amount, 90);
         }
         if self.dismantle { amount = apply_damage_percent(amount, 90); }
+        if self.damage_down_percent != 0 {
+            amount = apply_damage_percent(amount, 100 - u32::from(self.damage_down_percent));
+        }
         if self.riddle_fire {amount=apply_damage_percent(amount,115);}
         if self.brotherhood {amount=apply_damage_percent(amount,105);}
         if self.embolden {amount=apply_damage_percent(amount,105);}
@@ -217,6 +230,8 @@ pub(crate) fn action_damage_modifiers(actor: Option<&NetworkedActor>) -> ActionD
         fight_or_flight: paladin::damage_bonus(actor),
         reprisal: actor_has_status(actor,1193),
         dismantle: actor_has_status(actor,860),
+        damage_down_percent: actor.status_effects().and_then(|s| s.get(2911))
+            .map_or(0, |effect| effect.param.min(100)),
         riddle_fire:actor_has_status(actor,1181),
         brotherhood:actor_has_status(actor,1185),
         dancer_standard:actor.status_effects().and_then(|s|s.magnitude(1821)).unwrap_or(0),
@@ -227,6 +242,7 @@ pub(crate) fn action_damage_modifiers(actor: Option<&NetworkedActor>) -> ActionD
         starry_muse: actor_has_status(actor, pictomancer::STARRY),
         surging_tempest: actor_has_status(actor, warrior::SURGING_TEMPEST),
         job_damage_percent: job_for(actor.get_common_spawn().class_job).map_or(100,|job|job.damage_percent(actor)),
+        encounter_multiplier: Some(actor.encounter_damage_multiplier(None)),
         ..Default::default()
     };
 
@@ -304,6 +320,7 @@ pub(crate) fn apply_target_player_mitigation(
             * target.map_or(1.0,super::jobs::machinist::mitigation)
             * target.map_or(1.0,super::jobs::samurai::mitigation)
             * target.map_or(1.0,|a|super::jobs::red_mage::mitigation(a,damage_type))
+            * target.map_or(1.0, |a| a.encounter_damage_multiplier(Some(damage_type)))
             * if lb { 0.2 } else { 1.0 })
         .floor() as u32;
     }
@@ -964,6 +981,12 @@ fn resolve_player_action_id(
     game_data: &mut GameData,
     check_cooldown: bool,
 ) -> Option<u32> {
+    if request.action_type == ActionType::Action
+        && game_data.action_sheet.row(request.action_id).is_none()
+    {
+        tracing::warn!(action_id = request.action_id, "动作表中缺少请求的技能");
+        return None;
+    }
     let NetworkedActor::Player {
         combat_state,
         remove_cooldowns,
@@ -1035,6 +1058,12 @@ fn resolve_player_action_id(
         request.action_id
     };
 
+    if resolved_action_id != request.action_id
+        && game_data.action_sheet.row(resolved_action_id).is_none()
+    {
+        tracing::warn!(action_id = resolved_action_id, "动作表中缺少替换后的技能");
+        return None;
+    }
     // Only the immediate message handler checks the cooldown (to reject genuine double-casts). The
     // tick-driven execute path passes false, so the 500ms server-tick granularity can't spuriously
     // reject an action whose GCD was already validated and started at cast time.
@@ -1300,13 +1329,13 @@ pub fn handle_action_messages(
                 // when the group is really on cooldown, and fully resets (Path A) when it's idle.
                 let (recast_elapsed_centisec, recast_total_centisec) = {
                     let mut world = data.lock();
-                    let mut game_data = game_data.lock();
+                    let game_data = game_data.lock();
                     world
                         .find_actor_instance_mut(*from_actor_id)
                         .and_then(|instance| instance.find_actor_mut(*from_actor_id))
                         .and_then(|actor| {
                             if let NetworkedActor::Player { combat_state, .. } = actor {
-                                let group = game_data.get_action_cooldown_group(request.action_id);
+                                let group = game_data.action_sheet.row(request.action_id)?.CooldownGroup;
                                 if group > 0 {
                                     Some(combat_state.cooldown_timer_values(usize::from(group - 1)))
                                 } else {
@@ -1340,12 +1369,18 @@ pub fn handle_action_messages(
         }
 
         // Mounts always use a fixed 1s summon cast: the client sends the Mount *sheet* row as the
-        // action_id (so get_casttime, which reads the Action sheet, would return a bogus duration),
-        // and mount casts aren't affected by spell/skill speed. Everything else reads its cast time
-        // from the Action sheet and is shortened by the caster's speed with the client's exact
-        // (centisecond) rounding, so the cast finishes at the same instant on both sides.
+        // action_id. 道具使用 Item 表的读条秒数，只有普通技能应用职业速度修正。
         let cast_centisec = if resolved_request.action_type == ActionType::Mount {
             MOUNT_CAST_CENTISEC
+        } else if resolved_request.action_type == ActionType::Item {
+            let id = crate::inventory::item_id_base(resolved_request.action_id);
+            let Some(item) = game_data.lock().item_sheet.row(id) else {
+                return true;
+            };
+            u32::from(item.CastTimeSeconds) * 100
+        } else if resolved_request.action_type != ActionType::Action {
+            tracing::warn!(action_type = ?resolved_request.action_type, "暂不支持此动作类型");
+            return true;
         } else {
             let (cast_time_100ms, is_spell, action_aspect) = {
                 let mut game_data = game_data.lock();
@@ -1436,6 +1471,9 @@ pub fn handle_action_messages(
         let Some(instance) = world.find_actor_instance_mut(*from_actor_id) else {
             return true;
         };
+        if instance.duty_wipe.is_some() {
+            return true;
+        }
         if let Some(director) = instance.director.as_mut() {
             use super::director::EncounterVar;
             let value = director
@@ -1447,6 +1485,7 @@ pub fn handle_action_messages(
             if let EncounterVar::Int(count) = value {
                 *count = count.saturating_add(1);
             }
+            director.world_changed();
         }
 
         if cast_centisec > 0 {
@@ -1478,7 +1517,9 @@ pub fn handle_action_messages(
         // Start the server-side GCD now, at cast start. This handler runs immediately on the
         // request (not on the 500ms server tick like execute_action), so the anti-double-cast
         // check lines up with the client's locally predicted GCD instead of lagging a whole tick.
-        let started_cooldowns = if let Some(actor) = instance.find_actor_mut(*from_actor_id) {
+        let started_cooldowns = if resolved_request.action_type == ActionType::Action
+            && let Some(actor) = instance.find_actor_mut(*from_actor_id)
+        {
             let mut game_data = game_data.lock();
             start_action_cooldowns(actor, &mut game_data, resolved_request.action_id)
         } else {
@@ -1657,9 +1698,11 @@ pub fn execute_action(
         lua_player.combat_state = combat_state.clone();
         lua_player.level = actor.get_common_spawn().level as u16;
 
-        let combo_action_id = {
+        let combo_action_id = if resolved_request.action_type == ActionType::Action {
             let mut game_data = game_data.lock();
             game_data.get_combo_action(resolved_request.action_id)
+        } else {
+            0
         };
 
         (
@@ -1784,7 +1827,7 @@ pub fn execute_action(
                 actor,
                 instance,
             ),
-            _ => unimplemented!(),
+            _ => return,
         }
     };
 
@@ -1795,7 +1838,7 @@ pub fn execute_action(
         // animation never resolves — the caster stays stuck in the teleport pose. Resolve the
         // destination territory from the queued aetheryte and attach the effect to match retail.
         const TELEPORT_ACTION_ID: u32 = 5;
-        if resolved_request.action_id == TELEPORT_ACTION_ID {
+        if resolved_request.action_type == ActionType::Action && resolved_request.action_id == TELEPORT_ACTION_ID {
             let territory = {
                 let mut game_data = game_data.lock();
                 game_data
@@ -1869,6 +1912,9 @@ pub fn execute_action(
                 return;
             };
 
+            if instance.duty_wipe.is_some() {
+                return;
+            }
             let native_hit = job_for(class_job).is_none_or(|job|
                 job.hit_test(instance,from_actor_id,resolved_request.target.object_id,resolved_request.action_id));
             if !native_hit && let Some(job)=job_for(class_job) {job.filter_missed_effects(resolved_request.action_id,&mut effects_builder);}
@@ -1942,7 +1988,7 @@ pub fn execute_action(
             }
 
             // 神圣与法令以施术者为中心，只攻击敌方演员，不能把自身或选中队友作为伤害主目标。
-            if white_mage::is_white_mage(class_job)
+            if resolved_request.action_type == ActionType::Action && white_mage::is_white_mage(class_job)
                 && matches!(resolved_request.action_id, 139 | 25860 | 3571)
             {
                 let mut result = area::AreaResult::new(common_spawn.position);
@@ -2103,7 +2149,7 @@ pub fn execute_action(
                     _ => None,
                 })
                 .unwrap_or((0, DamageType::Physical));
-            aoe_radius = {
+            aoe_radius = if resolved_request.action_type == ActionType::Action {
                 let mut game_data = game_data.lock();
                 let cast_type = game_data.get_action_cast_type(resolved_request.action_id);
                 let effect_range = game_data.get_action_effect_range(resolved_request.action_id);
@@ -2114,6 +2160,8 @@ pub fn execute_action(
                 } else {
                     0.0
                 }
+            } else {
+                0.0
             };
             let cast_buff_eligible = {
                 let mut game_data = game_data.lock();
@@ -2238,9 +2286,9 @@ pub fn execute_action(
                             *amount,
                         );
 
-                        let mut game_data = game_data.lock();
-                        *damage_element =
-                            game_data.get_action_damage_element(resolved_request.action_id);
+                        if resolved_request.action_type == ActionType::Action {
+                            *damage_element = game_data.lock().get_action_damage_element(resolved_request.action_id);
+                        }
                     }
                     TargetEffectKind::Heal { amount, unk1 } => {
                         let heal_target = if unk1[4] & EFFECT_FLAG_AT_SOURCE != 0
@@ -2548,7 +2596,7 @@ pub fn execute_action(
                             .base_parameters
                             .calc_magical_damage(tick_action.potency as u32);
                         Some(TickDamageSnapshot {
-                            base_amount: source_damage_modifiers.apply_base_damage(base_amount),
+                            base_amount: source_damage_modifiers.snapshot_base_damage(base_amount),
                             roll_modifiers: source_damage_modifiers.against_target(instance.find_actor(tick_target)).roll,
                         })
                     }
@@ -2557,7 +2605,7 @@ pub fn execute_action(
                             .base_parameters
                             .calc_physical_damage(tick_action.potency as u32);
                         Some(TickDamageSnapshot {
-                            base_amount: source_damage_modifiers.apply_base_damage(base_amount),
+                            base_amount: source_damage_modifiers.snapshot_base_damage(base_amount),
                             roll_modifiers: source_damage_modifiers.against_target(instance.find_actor(tick_target)).roll,
                         })
                     }
@@ -2806,7 +2854,7 @@ pub fn execute_action(
                 None
             };
 
-            if remove_cooldowns {
+            if remove_cooldowns && resolved_request.action_type == ActionType::Action {
                 if let Some(actor) = instance.find_actor_mut(from_actor_id) {
                     let mut game_data = game_data.lock();
                     cleared_cooldown_groups =
@@ -2920,7 +2968,7 @@ pub fn execute_action(
                 let mut game_data = game_data.lock();
                 if resolved_request.action_type == ActionType::Item {
                     game_data
-                        .lookup_item_action_data(resolved_request.action_id)
+                        .lookup_item_action_data(crate::inventory::item_id_base(resolved_request.action_id))
                         .map(|(action_type, _, _)| action_type)
                         .unwrap_or(resolved_request.action_id as u16)
                 } else {
@@ -3045,7 +3093,7 @@ pub fn execute_action(
                             };
                             let damage_snapshot = match tick_action.kind {
                                 TickKind::DamageMagic => Some(TickDamageSnapshot {
-                                    base_amount: source_damage_modifiers.apply_base_damage(
+                                    base_amount: source_damage_modifiers.snapshot_base_damage(
                                         lua_player
                                             .base_parameters
                                             .calc_magical_damage(tick_action.potency as u32),
@@ -3053,7 +3101,7 @@ pub fn execute_action(
                                     roll_modifiers: source_damage_modifiers.against_target(instance.find_actor(target_id)).roll,
                                 }),
                                 TickKind::DamagePhysical => Some(TickDamageSnapshot {
-                                    base_amount: source_damage_modifiers.apply_base_damage(
+                                    base_amount: source_damage_modifiers.snapshot_base_damage(
                                         lua_player
                                             .base_parameters
                                             .calc_physical_damage(tick_action.potency as u32),
@@ -3738,6 +3786,7 @@ pub fn execute_enemy_action(
     lua: Arc<Mutex<KawariLua>>,
     from_actor_id: ObjectId,
     request: ActionRequest,
+    base_damage: Option<u32>,
 ) {
     if instance.find_actor(from_actor_id).is_some_and(NetworkedActor::is_action_locked){return;}
     let mut lua_player = LuaPlayer {
@@ -3781,6 +3830,7 @@ pub fn execute_enemy_action(
     }
 
     if let Some(mut effects_builder) = effects_builder {
+        let mut wire_effects = [TargetEffect::default(); 8];
         {
             let Some(actor) = instance.find_actor_mut(request.target.object_id) else {
                 return;
@@ -3824,7 +3874,7 @@ pub fn execute_enemy_action(
                         source_has_addle,
                         *damage_type,
                     );
-                    *amount = ((*amount as f64)
+                    *amount = (f64::from(base_damage.unwrap_or(*amount))
                         * variance
                         * outgoing_multiplier
                         * (1.0 - mitigation)
@@ -3835,15 +3885,23 @@ pub fn execute_enemy_action(
                         * super::jobs::machinist::mitigation(actor)
                         * super::jobs::samurai::mitigation(actor)
                         * super::jobs::red_mage::mitigation(actor,*damage_type)
+                        * actor.encounter_damage_multiplier(Some(*damage_type))
                         * incoming_multiplier
                         * reprisal_multiplier)
                         .floor() as u32;
                 }
             }
 
-            for effect in &effects_builder.effects {
-                if let TargetEffectKind::Damage { amount, .. } = effect.0 {
-                    actor.apply_damage(amount as u32);
+            for (index, effect) in effects_builder.effects.iter().enumerate() {
+                let mut wire = *effect;
+                if let TargetEffectKind::Damage { amount, .. } = &mut wire.0 {
+                    let hp_before = actor.get_common_spawn().health_points;
+                    actor.apply_damage(*amount);
+                    // 客户端先预演伤害，再应用权威 HP，避免过量命中显示负数。
+                    *amount = (*amount).min(hp_before);
+                }
+                if let Some(slot) = wire_effects.get_mut(index) {
+                    *slot = wire;
                 }
             }
         }
@@ -3878,17 +3936,12 @@ pub fn execute_enemy_action(
             );
         }
 
-        update_actor_hp_mp(network.clone(), instance, request.target.object_id);
-
         // Quoted by the `EffectResult` below so the status changes are tied to this action. See the
         // equivalent in `handle_action_messages`.
         let action_global_sequence;
 
         {
             let mut network = network.lock();
-
-            let mut effects = [TargetEffect::default(); 8];
-            effects[..effects_builder.effects.len()].copy_from_slice(&effects_builder.effects);
 
             let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::ActionEffect1(ActionEffect1 {
                 animation_target_id: request.target,
@@ -3899,7 +3952,7 @@ pub fn execute_enemy_action(
                 spell_id: request.action_id as u16,
                 source_sequence: request.sequence,
                 target_count: 1,
-                effects,
+                effects: wire_effects,
                 action_type: request.action_type,
                 global_sequence: network.global_action_sequence,
                 ..Default::default()
@@ -3950,27 +4003,42 @@ pub fn execute_enemy_action(
             let target_common_spawn = actor.get_common_spawn().clone();
             let shield = actor.shield_percent();
 
-            let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::EffectResult(EffectResult {
-                count: 1,
-                global_sequence: action_global_sequence,
-                target_id: request.target.object_id,
-                health_points: target_common_spawn.health_points,
-                max_health_points: target_common_spawn.max_health_points,
-                resource_points: target_common_spawn.resource_points,
-                target_index: 0,
-                classjob_id: target_common_spawn.class_job,
-                shield,
-                entry_count: num_entries,
-                statuses: entries,
-            }));
+            let target_id = request.target.object_id;
+            let data = if num_entries == 0 {
+                ServerZoneIpcData::EffectResultBasic {
+                    unk1: 1,
+                    unk2: action_global_sequence,
+                    target_id,
+                    current_hp: target_common_spawn.health_points,
+                    unk3: 0,
+                    unk4: 0,
+                }
+            } else {
+                ServerZoneIpcData::EffectResult(EffectResult {
+                    count: 1,
+                    global_sequence: action_global_sequence,
+                    target_id,
+                    health_points: target_common_spawn.health_points,
+                    max_health_points: target_common_spawn.max_health_points,
+                    resource_points: target_common_spawn.resource_points,
+                    target_index: 0,
+                    classjob_id: target_common_spawn.class_job,
+                    shield,
+                    entry_count: num_entries,
+                    statuses: entries,
+                })
+            };
+            let ipc = ServerZoneIpcSegment::new(data);
             let mut network = network.lock();
+            // 同一个技能效果序号下，受击方发送自己的 HP 确认和状态结果。
             network.send_in_range_inclusive_instance(
-                from_actor_id,
+                target_id,
                 instance,
-                FromServer::PacketSegment(ipc, from_actor_id),
+                FromServer::PacketSegment(ipc, target_id),
                 DestinationNetwork::ZoneClients,
             );
         }
+        update_actor_hp_mp(network, instance, request.target.object_id);
     }
 }
 
@@ -4053,7 +4121,7 @@ pub fn execute_item_action(
 ) -> Option<EffectsBuilder> {
     let lua = lua.lock();
 
-    let key = request.action_id;
+    let key = crate::inventory::item_id_base(request.action_id);
     let (action_type, action_data, additional_data);
     let is_misc;
     {
@@ -4173,12 +4241,17 @@ pub fn kill_actor(
     instance: &mut Instance,
     from_actor_id: ObjectId,
 ) {
-    if instance
-        .find_actor(from_actor_id)
-        .is_some_and(NetworkedActor::is_god_mode)
-    {
+    let Some(actor) = instance.find_actor_mut(from_actor_id) else {
         return;
+    };
+    if actor.is_god_mode() { return; }
+    if let NetworkedActor::Player { encounter_damage, .. } = actor {
+        encounter_damage.clear();
     }
+    // 坠落和脚本击杀会直接进入此处，未必已经通过伤害路径扣血。
+    let common = actor.get_common_spawn_mut();
+    let hp_changed = common.health_points != 0;
+    common.health_points = 0;
     if matches!(
         instance.find_actor(from_actor_id),
         Some(NetworkedActor::Player { .. })
@@ -4187,17 +4260,17 @@ pub fn kill_actor(
             super::effect::remove_effect_instance(network.clone(), instance, from_actor_id, status);
         }
     }
-    let mut network = network.lock();
+    let mut net = network.lock();
 
     set_character_mode(
         instance,
-        &mut network,
+        &mut net,
         from_actor_id,
         CharacterMode::Dead,
         0,
     );
 
-    network.send_ac_in_range_inclusive_instance(
+    net.send_ac_in_range_inclusive_instance(
         instance,
         from_actor_id,
         ActorControlCategory::Kill { animation_id: 0 },
@@ -4259,7 +4332,7 @@ pub fn kill_actor(
         for (gimmick_id, states) in new_timeline_states {
             let actor_id = instance.find_object_by_bind_layout_id(gimmick_id);
             if let Some(actor_id) = actor_id {
-                set_shared_group_timeline_state(instance, &mut network, actor_id, &states);
+                set_shared_group_timeline_state(instance, &mut net, actor_id, &states);
             }
         }
 
@@ -4272,6 +4345,10 @@ pub fn kill_actor(
             },
         );
     }
+    drop(net);
+    if hp_changed {
+        update_actor_hp_mp(network, instance, from_actor_id);
+    }
 }
 
 /// Updates other actors about this actor's HP and MP.
@@ -4280,6 +4357,7 @@ pub fn update_actor_hp_mp(
     instance: &mut Instance,
     target_actor_id: ObjectId,
 ) {
+    instance.wake_encounter();
     if let Some(actor) = instance.find_actor_mut(target_actor_id)
         && actor.is_god_mode()
     {
@@ -4999,5 +5077,15 @@ mod tests {
         let modifiers = action_damage_modifiers(actor);
         // 1000 base damage * (100 + 6)% = 1060.
         assert_eq!(modifiers.apply_base_damage(1000), 1060);
+    }
+
+    #[test]
+    fn encounter_damage_down_uses_its_percentage() {
+        let mut instance = Instance::default();
+        let id = ObjectId(1);
+        instance.insert_empty_actor(id);
+        let effects = instance.find_actor_mut(id).unwrap().status_effects_mut().unwrap();
+        effects.add(2911, 50, 30.0);
+        assert_eq!(action_damage_modifiers(instance.find_actor(id)).apply_base_damage(1000), 500);
     }
 }

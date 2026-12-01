@@ -29,6 +29,8 @@ end
 function onTick(d,dt,t)
     if state.phase~="battle" then return end
     state.time=t;state.timeline:update(d,t,function()end,state);state.actor_motion:Update(d,dt,t)
+    local at = math.min(state.timeline:next_deadline(t), state.actor_motion:next_deadline(t))
+    if at < math.huge then return at end
 end
 function onActorDeath(d,base,p,id)
     if state.phase=="battle" and id==d:actor_id("boss") then

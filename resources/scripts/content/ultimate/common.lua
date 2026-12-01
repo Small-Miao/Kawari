@@ -47,6 +47,9 @@ function M.install(content)
         Mechanics.tick(d,state,t)
         state.timeline:update(d,t,state)
         state.actor_motion:Update(d,dt,t)
+        local at = math.min(state.timeline:next_deadline(t), state.actor_motion:next_deadline(t),
+            state.enrage_at or math.huge, next(state.marches or {}) and t + 1/30 or math.huge)
+        if at < math.huge then return at end
     end
     function onActorDeath(d,base,pos,actor_id)
         if state.phase=="waiting" or state.phase=="complete" then return end

@@ -1,0 +1,27 @@
+using Kawari.Encounters;
+using Kawari.Encounters.Scripting;
+
+public sealed class EventDeadlines : IEncounterScript
+{
+    public string DefinitionId => "deadlines";
+    public void Configure(ScriptResources r)
+    {
+        r.Bosses[new("boss")] = new(9020, 1, EngageRange: 5);
+        r.Actions[new("hit")] = 29452;
+    }
+    public void OnSetup(IEncounterScope round)
+    {
+        var boss = round.Entities.SpawnBoss("boss", new("boss"), new(Position.Center));
+        round.After(0.037, () => boss.SetModelState(7));
+    }
+    public void OnBattleStart(IEncounterScope battle)
+    {
+        var boss = battle.Entities.RequireBoss("boss");
+        battle.After(0.041, () =>
+        {
+            boss.Teleport(new(97, 0, 103), 1);
+            boss.PlayAction(new("hit"));
+            battle.Combat.Damage(boss, new("hit"), battle.Party.Living(), 1000);
+        });
+    }
+}

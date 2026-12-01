@@ -33,6 +33,7 @@ pub struct ActiveCast {
     pub token: u64,
     pub application: Option<u64>,
     pub expires: std::time::Instant,
+    pub omen_at: std::time::Instant,
     pub action: u32,
     pub spell: u16,
     pub rotation: f32,
@@ -42,9 +43,12 @@ pub struct ActiveCast {
 
 #[derive(Debug)]
 pub struct EncounterRuntime {
+    pub(super) dirty: bool,
+    pub(super) next_lua_tick: Option<f64>,
     pub limit_break_gauge: Option<u32>,
     pub hit_trigger: Option<ObjectId>,
     pub requires_damage: bool,
+    pub party_ready: bool,
     pub map_effects: Vec<(u8, (u16, u16))>,
     pub bgm: Option<u32>,
     pub map_setup: Option<kawari::ipc::zone::MapEffects>,
@@ -60,6 +64,7 @@ pub struct EncounterRuntime {
     pub effects: HashMap<ObjectId, Vec<StatusEffect>>,
     pub owned_effects: HashMap<(ObjectId, u16), ObjectId>,
     pub script_statuses: HashMap<(ObjectId, u16, ObjectId), u64>,
+    pub(super) has_player_damage_modifiers: bool,
     pub status_revisions: HashMap<u64, u32>,
     pub status_changes: Vec<StatusChange>,
     pub controls: HashMap<ObjectId, Vec<ActorControlCategory>>,
@@ -69,9 +74,12 @@ pub struct EncounterRuntime {
 impl Default for EncounterRuntime {
     fn default() -> Self {
         Self {
+            dirty: true,
+            next_lua_tick: None,
             limit_break_gauge: None,
             hit_trigger: None,
             requires_damage: false,
+            party_ready: false,
             map_effects: Default::default(),
             bgm: None,
             map_setup: None,
@@ -87,6 +95,7 @@ impl Default for EncounterRuntime {
             effects: HashMap::new(),
             owned_effects: HashMap::new(),
             script_statuses: HashMap::new(),
+            has_player_damage_modifiers: false,
             status_revisions: HashMap::new(),
             status_changes: Vec::new(),
             controls: HashMap::new(),
@@ -114,6 +123,7 @@ impl EncounterRuntime {
         self.omen_sources.remove(&actor);
     }
     pub fn cancel_all(&mut self) {
+        self.next_lua_tick = None;
         self.epoch = generation();
         self.actors.clear();
         self.casts.clear();

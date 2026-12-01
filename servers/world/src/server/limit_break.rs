@@ -282,6 +282,9 @@ pub fn execute(
                     Kind::Caster => 250000,
                     _ => 260000,
                 };
+                let amount = (f64::from(amount)
+                    * instance.find_actor(source).map_or(1.0, |actor| actor.encounter_damage_multiplier(None)))
+                    .floor() as u32;
                 if let Some(a) = instance.find_actor_mut(*id) {
                     a.apply_damage(amount);
                 }

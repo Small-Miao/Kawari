@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::Instant,
 };
 
@@ -11,8 +11,16 @@ use crate::{
 use glam::Vec3;
 use kawari::{
     common::{DistanceRange, ObjectId, Position, STRIKING_DUMMY_NAME_ID, Timeline},
-    ipc::zone::{CommonSpawn, Conditions, SpawnNpc, SpawnObject, SpawnPlayer, SpawnTreasure},
+    ipc::zone::{CommonSpawn, Conditions, DamageType, SpawnNpc, SpawnObject, SpawnPlayer, SpawnTreasure},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EncounterDamageModifier {
+    pub kind: Option<DamageType>,
+    pub multiplier: f64,
+    pub outgoing: bool,
+    pub status: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NpcState {
@@ -51,6 +59,7 @@ pub enum NetworkedActor {
         distance_range: DistanceRange,
         // TODO: make this is the single source-of-truth, instead of ZoneConnection handling it?
         conditions: Conditions,
+        watching_cutscene: bool,
         /// If this actor is currently executing a gimmick jump, and has yet to land.
         executing_gimmick_jump: bool,
         // If this actor is currently inside of an instance exit range.
@@ -68,6 +77,7 @@ pub enum NetworkedActor {
         hated_by: HashMap<ObjectId, u8>,
         /// 上次发给此玩家的敌人列表及选中敌人的队内排名。
         last_enmity_sent: super::enmity::Snapshot,
+        encounter_damage: BTreeMap<u64, EncounterDamageModifier>,
     },
     Npc {
         state: NpcState,
@@ -79,16 +89,24 @@ pub enum NetworkedActor {
         spawn_position: Vec3,
         spawn: SpawnNpc,
         timeline: Timeline,
-        /// In half-seconds (the current server logic tick.)
+        /// Number of NPC behavior ticks since spawning, excluding AI pauses.
         timeline_position: i64,
         /// Persistent hate values keyed by actor id.
         hate_list: super::enmity::HateList,
+        /// 控制玩家敌人列表和字母标记的显示。
+        show_in_enemy_list: bool,
         /// Whether this NPC is currently invulnerable to all attacks.
         currently_invulnerable: bool,
         /// When true, the NPC's behavior (chase + auto-attack/abilities) is paused — used while a
         /// boss is "off the field" doing a mechanic (e.g. Ifrit's Crimson Cyclone jump-away) so it
         /// doesn't keep hitting players while hidden. It stays alive and keeps its hate list.
         ai_paused: bool,
+        auto_attack_enabled: bool,
+        /// 下次可普攻的 AI Tick。只因朝向未到位而延迟时，保留已到期的普攻。
+        next_auto_attack_tick: Option<i64>,
+        auto_attack_damage: Option<u32>,
+        auto_attack_range: Option<f32>,
+        engage_range: Option<f32>,
         /// Whether this NPC can be targeted by players. Defaults to true. Visual-only actors (e.g.
         /// Crimson Cyclone clones) set this false; it's re-applied via an ActorControl on every
         /// walked-in spawn, since the spawn packet itself has no targetable field and the client
@@ -117,6 +135,30 @@ pub enum NetworkedActor {
 }
 
 impl NetworkedActor {
+    pub(super) fn encounter_damage_multiplier(&self, incoming: Option<DamageType>) -> f64 {
+        let Self::Player { encounter_damage, .. } = self else {
+            return 1.0;
+        };
+        let mut product = 1.0;
+        for rule in encounter_damage.values() {
+            let matches = match incoming {
+                None => rule.outgoing,
+                Some(kind) => !rule.outgoing && rule.kind.is_none_or(|filter| {
+                    filter == kind || filter == DamageType::Physical && matches!(
+                        kind, DamageType::Slashing | DamageType::Piercing | DamageType::Blunt | DamageType::Shot
+                    )
+                }),
+            };
+            if matches {
+                if rule.multiplier == 0.0 {
+                    return 0.0;
+                }
+                product *= rule.multiplier;
+            }
+        }
+        product
+    }
+
     pub fn common_spawn(&self) -> Option<&CommonSpawn> {
         match &self {
             NetworkedActor::Player { spawn, .. } => Some(&spawn.common),

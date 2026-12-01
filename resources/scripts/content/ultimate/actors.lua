@@ -118,4 +118,14 @@ function Actors:Update(d, dt, now)
     end
 end
 
+function Actors:next_deadline(now)
+    local earliest = math.huge
+    for key, plan in pairs(self.plans) do
+        local unlock = self.locks[key] or 0
+        if unlock > now then earliest = math.min(earliest, unlock)
+        elseif not plan.face and plan.speed > 0 then earliest = math.min(earliest, now + 1/30) end
+    end
+    return earliest
+end
+
 return Actors

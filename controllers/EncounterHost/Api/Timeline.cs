@@ -78,6 +78,14 @@ public sealed class TimelineRunner
     }
     public void Start() { Running=true; index=cursor=0; start=0; entered=false; }
     public void Cancel() => Running=false;
+    internal double? NextDeadline(double now)
+    {
+        if (!Running || index >= nodes.Length) return null;
+        var (_, node, events) = nodes[index];
+        if (cursor < events.Length) return start + events[cursor].At;
+        var end = start + node.Duration;
+        return node.WaitUntil != null && now + 1e-8 >= end ? end + node.Timeout : end;
+    }
     public void Update(EncounterContext context)
     {
         while(Running && index<nodes.Length)
@@ -108,7 +116,10 @@ public sealed class EncounterContext
     private readonly PriorityQueue<(long Epoch,Action<EncounterContext> Run),(double At,long Order)> schedule=new();
     private long epoch, order;
     private bool started;
+    private double lastTimelineTime;
+    private double lastMotionTime;
     private ScriptRuntime? script;
+    private ScriptScope? battleScope;
     private static long nextInstance;
     internal ulong InstanceId { get; }
     internal ulong RoundId { get; }
@@ -146,22 +157,41 @@ public sealed class EncounterContext
     public void Initialize(InputFrame frame)
     {
         D.Read(frame);
+        Time = EventTime = frame.time;
         Definition.OnTimeLineInit?.Invoke(this);
         if (Definition.Script is {} author)
         {
             script = new ScriptRuntime(this);
             author.OnSetup(script.Round);
+            script.ReadPartyReady(frame.partyReady);
             script.Dispatch();
+            var count = 0;
+            RunDue(ref count);
         }
     }
     public void Reset(InputFrame frame)
-    { Cancel(); started=false; Time=Delta=EventTime=0; Phase="waiting"; Status="等待开战"; D.ClearLocal(); D.Read(frame); Definition.OnReset?.Invoke(this); }
+    { Cancel(); started=false; lastMotionTime=lastTimelineTime=Time=Delta=EventTime=0; Phase="waiting"; Status="等待开战"; D.ClearLocal(); D.Read(frame); Definition.OnReset?.Invoke(this); }
     public void BeforeReplace()
     { Cancel(); Definition.OnReset?.Invoke(this); Cancel(); }
     public void Advance(InputFrame frame)
     {
+        if (frame.battle && !started && frame.prepullDuration is double offset)
+        {
+            // 战斗从零计时；已在入场阶段注册的回调保留其绝对到期时间和注册顺序。
+            var queued = schedule.UnorderedItems.ToArray();
+            schedule.Clear();
+            foreach (var (entry, due) in queued)
+                schedule.Enqueue(entry, (Math.Max(0, due.At - offset), due.Order));
+            Motion.Rebase(offset);
+            Time = lastTimelineTime = lastMotionTime = 0;
+        }
         if(!double.IsFinite(frame.time)||frame.time<0||frame.time+1e-8<Time) throw new InvalidDataException("实例时钟倒退或无效");
-        Delta=frame.time-Time; Time=frame.time; EventTime=Time; D.Read(frame);
+        if (!frame.eventOnly)
+        {
+            Delta = frame.time - lastTimelineTime;
+            lastTimelineTime = frame.time;
+        }
+        Time=frame.time; EventTime=Time; D.Read(frame);
         script?.BeginFrame();
         foreach(var e in frame.events)
         {
@@ -174,6 +204,16 @@ public sealed class EncounterContext
             }
             Definition.OnEvent?.Invoke(this,e);
         }
+        if (frame.eventOnly)
+        {
+            if (started && Phase is not ("complete" or "stopped")) UpdateMotion();
+            return;
+        }
+        if (script is not null)
+        {
+            script.ReadPartyReady(frame.partyReady);
+            script.Dispatch();
+        }
         if(Phase is "complete" or "stopped") return;
         if(frame.battle&&!started)
         {
@@ -181,21 +221,38 @@ public sealed class EncounterContext
             if (script is not null)
             {
                 Phase = "battle";
-                Definition.Script!.OnBattleStart(script.Round.Child("战斗"));
+                battleScope = new ScriptScope(script, script.Round, "战斗");
+                Definition.Script!.OnBattleStart(battleScope);
                 script.Dispatch();
             }
             Timeline.Start();
         }
         if(Phase is "complete" or "stopped") return;
         var count=0;
+        RunDue(ref count);
+        if (frame.battle && Phase is not ("complete" or "stopped") &&
+            battleScope is { Active: true } battle && script is not null)
+        {
+            Definition.Script!.Tick(battle, Delta);
+            script.Dispatch();
+        }
+        Definition.OnTick?.Invoke(this);
+        if(started) { Timeline.Update(this); RunDue(ref count); UpdateMotion(); }
+        else { Motion.UpdateTimed(Time); lastMotionTime = Time; }
+    }
+    private void RunDue(ref int count)
+    {
         while(schedule.TryPeek(out var pending,out var due)&&due.At<=Time+1e-8)
         {
             if(++count>10000) throw new InvalidOperationException("本帧延时回调超过上限");
             schedule.Dequeue(); if(pending.Epoch==epoch) { EventTime=due.At; pending.Run(this); script?.Dispatch(); }
         }
         EventTime=Time;
-        Definition.OnTick?.Invoke(this);
-        if(started) { Timeline.Update(this); Motion.Update(Delta,Time); }
+    }
+    private void UpdateMotion()
+    {
+        Motion.Update(Time - lastMotionTime, Time);
+        lastMotionTime = Time;
     }
     public void Schedule(double seconds,Action<EncounterContext> callback)
     { if(!double.IsFinite(seconds)||seconds<0||seconds>604800) throw new ArgumentOutOfRangeException(nameof(seconds)); schedule.Enqueue((epoch,callback),(EventTime+seconds,++order)); }
@@ -226,10 +283,16 @@ public sealed class EncounterContext
         }
         finally { EventTime = start; }
     }
-    public void Cancel() { epoch++; schedule.Clear(); Timeline.Cancel(); Motion.Clear(); script?.Round.Dispose(); }
+    public void Cancel() { epoch++; schedule.Clear(); Timeline.Cancel(); Motion.Clear(); script?.Round.Dispose(); battleScope = null; }
     public void Complete() { Phase="complete"; Status="已通关"; Cancel(); D.CancelPending(); D.Complete(); }
     public void Stop(string reason) { Phase="stopped"; Status=reason; Cancel(); Definition.OnStop?.Invoke(this); D.Stop(reason); }
-    public object Report() => Definition.Script is null
-        ? new { name=Definition.TimeLineName,phase=Timeline.Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts }
-        : new { name=Definition.TimeLineName,phase=Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts,nativeScript=true,round=RoundId };
+    public object Report()
+    {
+        double? nextAt = schedule.TryPeek(out _, out var due) ? due.At : null;
+        if (Timeline.NextDeadline(Time) is double cue) nextAt = Math.Min(nextAt ?? cue, cue);
+        if (Motion.NextSample(Time) is double sample) nextAt = Math.Min(nextAt ?? sample, sample);
+        return Definition.Script is null
+            ? new { name=Definition.TimeLineName,phase=Timeline.Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts,nextAt }
+            : new { name=Definition.TimeLineName,phase=Phase,node=Timeline.Node,status=Status,time=Time,debugShortcuts=Definition.DebugShortcuts,nativeScript=true,fastCastEvents=true,round=RoundId,nextAt };
+    }
 }

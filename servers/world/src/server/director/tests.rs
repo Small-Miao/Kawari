@@ -68,7 +68,13 @@ fn actors() -> (Instance, ObjectId, ObjectId) {
             timeline_position: 0,
             hate_list: HashMap::new(),
             currently_invulnerable: false,
+            show_in_enemy_list: true,
             ai_paused: false,
+            auto_attack_enabled: true,
+            next_auto_attack_tick: None,
+            auto_attack_damage: None,
+            auto_attack_range: None,
+            engage_range: None,
             targetable: true,
             visible: true,
             cast_locked: false,
@@ -76,6 +82,579 @@ fn actors() -> (Instance, ObjectId, ObjectId) {
         },
     );
     (instance, source, player)
+}
+
+#[test]
+#[ignore = "需要本机 x6r8 导航网格"]
+fn m8s_chase_faces_stationary_target_after_reaching_melee_range() {
+    let (mut instance, boss, player) = actors();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../navimesh/bg/ex5/01_xkt_x6/rad/x6r8/navimesh/x6r8.nvm",
+    );
+    instance.navmesh = crate::Navmesh::from_existing(&std::fs::read(path).unwrap()).unwrap();
+    let center = Vec3::new(100., 0., 100.);
+    let destination = Vec3::new(100., 0., 88.);
+    instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position = Position(destination);
+    let Some(NetworkedActor::Npc { spawn, spawn_position, state, navmesh_target, hate_list, auto_attack_range, .. }) =
+        instance.find_actor_mut(boss) else { unreachable!() };
+    spawn.common.position = Position(center);
+    *spawn_position = center;
+    *auto_attack_range = Some(7.);
+    hate_list.insert(player, 1);
+    super::super::npc_behavior::acquire_target(state, navmesh_target, spawn, player);
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let game = Arc::new(Mutex::new(GameData::default()));
+    let lua = Arc::new(Mutex::new(KawariLua(Lua::new())));
+    for tick in 0..16 {
+        super::super::npc_behavior::npc_behavior(network.clone(), lua.clone(), game.clone(), &mut instance);
+        let pose = instance.find_actor(boss).unwrap().get_common_spawn();
+        let expected = (tick + 1).min(4) as f32 * std::f32::consts::FRAC_PI_4;
+        assert!((pose.rotation.abs() - expected).abs() < 0.001);
+    }
+    let position = instance.find_actor(boss).unwrap().position().0;
+    assert!((position.distance(destination) - 7.).abs() < 0.001);
+}
+
+#[test]
+fn lua_tick_wakes_on_input_and_exact_deadlines_then_idles() {
+    let (mut instance, _, _) = actors();
+    let game = Arc::new(Mutex::new(GameData::default()));
+    let net = Arc::new(Mutex::new(NetworkState::default()));
+    let d = instance.director.as_mut().unwrap();
+    d.lua.0.load(r#"
+        ticks = 0
+        function onBattleStart(d)
+            d:schedule(0.037, function() fired = true end)
+        end
+        function onTick(d, dt, t)
+            ticks = ticks + 1
+            if t < 0.064 then return 0.064 end
+        end
+    "#).exec().unwrap();
+    d.start_battle();
+    let start = d.battle_started_at.unwrap();
+    let advance = |instance: &mut Instance, ms| drive_encounter(&net, &game, instance, start + Duration::from_millis(ms)).1;
+    assert_eq!(advance(&mut instance, 0), Some(start + Duration::from_millis(37)));
+    assert_eq!(advance(&mut instance, 37), Some(start + Duration::from_millis(64)));
+    assert!(instance.director.as_ref().unwrap().lua.0.globals().get::<bool>("fired").unwrap());
+    assert_eq!(advance(&mut instance, 64), None);
+    assert_eq!(advance(&mut instance, 1000), None);
+    assert_eq!(instance.director.as_ref().unwrap().lua.0.globals().get::<u32>("ticks").unwrap(), 3);
+    instance.wake_encounter();
+    assert_eq!(advance(&mut instance, 1001), None);
+    assert_eq!(instance.director.as_ref().unwrap().lua.0.globals().get::<u32>("ticks").unwrap(), 4);
+}
+
+#[test]
+fn teleport_then_resume_ai_discards_old_chase_in_one_batch() {
+    let (mut instance, boss, player) = actors();
+    let NetworkedActor::Npc { navmesh_path, navmesh_path_lerp, navmesh_target, last_position, hate_list, .. } =
+        instance.find_actor_mut(boss).unwrap() else { unreachable!() };
+    navmesh_path.push_back(Vec3::X);
+    *navmesh_path_lerp = 0.5;
+    *navmesh_target = Some(player);
+    *last_position = Some(Vec3::ZERO);
+    hate_list.insert(player, 10);
+
+    let center = Position(Vec3::new(100., 0., 100.));
+    instance.director.as_mut().unwrap().tasks.extend([
+        LuaDirectorTask::SetAiPaused { actor_id: boss, paused: true },
+        LuaDirectorTask::MoveActor { actor_id: boss, position: center, rotation: 1. },
+        LuaDirectorTask::SetAiPaused { actor_id: boss, paused: false },
+    ]);
+    director_tick(Arc::new(Mutex::new(NetworkState::default())), Arc::new(Mutex::new(GameData::default())), &mut instance);
+    let NetworkedActor::Npc { spawn, ai_paused, navmesh_path, navmesh_path_lerp, navmesh_target, last_position, hate_list, .. } =
+        instance.find_actor(boss).unwrap() else { unreachable!() };
+    assert_eq!((spawn.common.position, spawn.common.rotation), (center, 1.));
+    assert!(!ai_paused && navmesh_path.is_empty() && navmesh_target.is_none());
+    assert_eq!((*navmesh_path_lerp, *last_position), (0., None));
+    assert_eq!(hate_list.get(&player), Some(&10));
+}
+
+#[test]
+fn ranged_hit_pulls_boss_with_ai_claim_and_broadcasts_once() {
+    let (mut instance, boss, player) = actors();
+    instance.duty_commenced = true;
+    instance.commenced_actors.insert(player);
+    instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position = Position(Vec3::X * 20.0);
+    let d = instance.director.as_mut().unwrap();
+    d.runtime.hit_trigger = Some(boss);
+    d.runtime.requires_damage = true;
+    d.bosses.insert(18215, DirectorBoss {
+        state: DirectorBossState::Open, actor_id: boss, wall_id: 0, line_id: 0, place_name: 0,
+    });
+    let Some(NetworkedActor::Npc { engage_range, hate_list, .. }) = instance.find_actor_mut(boss) else { unreachable!() };
+    *engage_range = Some(5.0);
+    hate_list.insert(player, 300);
+
+    let net = Arc::new(Mutex::new(NetworkState::default()));
+    let mut client = crate::server::ClientState::default();
+    client.actor_allocator.reserve(boss).unwrap();
+    let (channel, mut rx) = tokio::sync::mpsc::channel(16);
+    net.lock().clients.insert(ClientId::default(), (crate::ClientHandle {
+        id: ClientId::default(), actor_id: player, content_id: 0, account_id: 0, channel,
+    }, client));
+    notify_attack_hit(&mut instance, player, boss, 0);
+    assert!(instance.director.as_ref().unwrap().battle_started_at.is_none());
+    notify_attack_hit(&mut instance, player, boss, 30);
+    let started = instance.director.as_ref().unwrap().battle_started_at.unwrap();
+    assert_eq!(instance.director.as_ref().unwrap().bosses[&18215].state, DirectorBossState::Aggro);
+    let Some(NetworkedActor::Npc { state, navmesh_target, spawn, hate_list, engage_range, .. }) =
+        instance.find_actor(boss) else { unreachable!() };
+    assert_eq!((*navmesh_target, *engage_range), (Some(player), None));
+    assert_eq!(*state, NpcState::Hate);
+    assert!(spawn.character_data_flags.contains(CharacterDataFlag::IN_COMBAT));
+    assert_eq!((spawn.common.target_id.object_id, spawn.common.combat_tagger_id.object_id, spawn.common.combat_tag_type), (player, player, 1));
+    assert_eq!(hate_list[&player], 300);
+    notify_attack_hit(&mut instance, player, boss, 10);
+    encounter_position_changed(&mut instance);
+    director_tick(net, Arc::new(Mutex::new(GameData::default())), &mut instance);
+    assert_eq!(instance.director.as_ref().unwrap().battle_started_at, Some(started));
+    assert!(matches!(rx.try_recv(), Ok(FromServer::ActorControlTarget(id, target, ActorControlCategory::SetTarget {})) if id == boss && target.object_id == player));
+    assert!(matches!(rx.try_recv(), Ok(FromServer::ActorControl(id, ActorControlCategory::SetBattle { battle: true })) if id == boss));
+    assert!(matches!(rx.try_recv(), Ok(FromServer::PacketSegment(packet, id)) if id == boss && matches!(packet.data, ServerZoneIpcData::FirstAttack { combat_tagger, .. } if combat_tagger == player)));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn proximity_pull_waits_for_duty_party_then_activates_boss_once() {
+    use kawari::ipc::zone::Condition;
+
+    let (mut instance, boss, player) = actors();
+    let second = ObjectId(3);
+    instance.insert_empty_actor(second);
+    instance.duty_commenced = true;
+    instance.commenced_actors.insert(player);
+    let NetworkedActor::Npc { ai_paused, engage_range, .. } = instance.find_actor_mut(boss).unwrap() else {
+        unreachable!();
+    };
+    *ai_paused = true;
+    *engage_range = Some(8.0);
+    let runtime = &mut instance.director.as_mut().unwrap().runtime;
+    runtime.hit_trigger = Some(boss);
+    runtime.requires_damage = true;
+    instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position =
+        Position(Vec3::new(8.0, 0.0, 0.0));
+    notify_attack_hit(&mut instance, player, boss, 1);
+    encounter_tick(&mut instance, Instant::now());
+    assert!(instance.director.as_ref().unwrap().battle_started_at.is_none());
+    assert!(!instance.director.as_ref().unwrap().runtime.party_ready);
+
+    instance.commenced_actors.insert(second);
+    let NetworkedActor::Player { watching_cutscene, .. } =
+        instance.find_actor_mut(second).unwrap() else { unreachable!() };
+    *watching_cutscene = true;
+    encounter_tick(&mut instance, Instant::now());
+    assert!(!instance.director.as_ref().unwrap().runtime.party_ready);
+    let NetworkedActor::Player { watching_cutscene, conditions, .. } =
+        instance.find_actor_mut(second).unwrap() else { unreachable!() };
+    *watching_cutscene = false;
+    conditions.set_condition(Condition::WatchingCutscene78);
+    assert!(!instance.party_cutscenes_finished());
+    let NetworkedActor::Player { conditions, .. } = instance.find_actor_mut(second).unwrap() else {
+        unreachable!();
+    };
+    conditions.remove_condition(Condition::WatchingCutscene78);
+
+    // 队友死亡时，即使站在 Boss 脚下也不触发。存活玩家在范围外。
+    instance.find_actor_mut(second).unwrap().get_common_spawn_mut().health_points = 0;
+    instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position =
+        Position(Vec3::new(8.1, 0.0, 0.0));
+    encounter_tick(&mut instance, Instant::now());
+    assert!(instance.director.as_ref().unwrap().runtime.party_ready);
+    assert!(instance.director.as_ref().unwrap().battle_started_at.is_none());
+
+    instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position =
+        Position(Vec3::new(8.0, 0.0, 0.0));
+    encounter_tick(&mut instance, Instant::now());
+    let director = instance.director.as_ref().unwrap();
+    let started = director.battle_started_at.expect("范围边界应触发开战");
+    assert!(director.runtime.hit_trigger.is_none());
+    let NetworkedActor::Npc { ai_paused, engage_range, hate_list, .. } =
+        instance.find_actor(boss).unwrap() else { unreachable!() };
+    assert!(!ai_paused && engage_range.is_none() && hate_list.get(&player) == Some(&1));
+    encounter_tick(&mut instance, Instant::now());
+    assert_eq!(instance.director.as_ref().unwrap().battle_started_at, Some(started));
+}
+
+#[test]
+fn duty_wipe_restores_players_and_recommences_with_recorded_events() {
+    use kawari::common::CharacterMode;
+    use kawari::ipc::zone::WarpType;
+
+    let (mut instance, _, first) = actors();
+    let respawn = (Position(Vec3::new(6., 2., -5.)), -0.75);
+    instance.duty_spawn_points.entry = Some((Position(Vec3::new(-10., 2., 13.)), 1.5));
+    instance.duty_spawn_points.wipe = Some(respawn);
+    let second = ObjectId(3);
+    instance.insert_empty_actor(second);
+    let common = instance.find_actor_mut(second).unwrap().get_common_spawn_mut();
+    common.health_points = 1_000;
+    common.max_health_points = 1_000;
+    let now = Instant::now();
+    instance.duty_commenced = true;
+    instance.commenced_actors.extend([first, second]);
+    instance.duty_started_at = Some(now - Duration::from_secs(100));
+    instance.duty_duration_secs = 7200;
+    instance.content_director_id = HandlerId(0x80037586);
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+    network.lock().clients.insert(ClientId::default(), (crate::ClientHandle {
+        id: ClientId::default(), channel: sender, actor_id: first, content_id: 0, account_id: 0,
+    }, Default::default()));
+
+    let director = instance.director.as_mut().unwrap();
+    director.start_battle();
+    director.runtime.party_ready = true;
+    let before = director.runtime.guard(second, second);
+    let down = |instance: &mut Instance, who| {
+        let common = instance.find_actor_mut(who).unwrap().get_common_spawn_mut();
+        common.health_points = 0;
+        common.resource_points = 0;
+        common.max_resource_points = 10_000;
+        common.mode = CharacterMode::Dead;
+    };
+    down(&mut instance, first);
+    assert!(super::super::duty_wipe::advance(&network, &mut instance, now));
+    assert!(receiver.try_recv().is_err());
+    down(&mut instance, second);
+    assert!(!super::super::duty_wipe::advance(&network, &mut instance, now));
+    assert!(!instance.director.as_ref().unwrap().runtime.valid(before, second, second));
+    assert!(!super::super::duty_wipe::advance(&network, &mut instance, now + Duration::from_secs(3)));
+    assert_eq!(instance.find_actor(first).unwrap().get_common_spawn().health_points, 0);
+    assert!(!super::super::duty_wipe::advance(&network, &mut instance, now + Duration::from_millis(3200)));
+    assert_eq!(instance.find_actor(first).unwrap().get_common_spawn().health_points, 0);
+    assert!(!super::super::duty_wipe::advance(&network, &mut instance, now + Duration::from_millis(3325)));
+    for who in [first, second] {
+        let player = instance.find_actor(who).unwrap().get_common_spawn();
+        assert_eq!((1000, 10_000, CharacterMode::Normal), (player.health_points, player.resource_points, player.mode));
+        assert_eq!((player.position, player.rotation), respawn);
+    }
+    assert!(instance.director.as_ref().unwrap().battle_started_at.is_none());
+    assert!(!instance.director.as_ref().unwrap().runtime.party_ready);
+    for _ in 0..2 {
+        assert!(super::super::duty_wipe::handle_transport(&mut network.lock(), &mut instance, first,
+            &kawari::ipc::zone::ClientTriggerCommand::FinishZoning { location_change_type: 2, position_change_type: 25 }));
+    }
+    assert!(super::super::duty_wipe::advance(&network, &mut instance, now + Duration::from_secs(10)));
+    assert!(instance.duty_wipe.is_some());
+    assert!(super::super::duty_wipe::advance(&network, &mut instance, now + Duration::from_millis(10_300)));
+    assert!(instance.duty_wipe.is_none());
+    assert!(instance.party_cutscenes_finished());
+    let mut events = Vec::new();
+    let mut pushed_position = false;
+    let mut prepared = false;
+    let mut confirmed = 0;
+    while let Ok(message) = receiver.try_recv() {
+        let FromServer::PacketSegment(packet, actor) = message else {
+            continue;
+        };
+        match packet.data {
+            ServerZoneIpcData::ActorControlSelf(ActorControlSelf {
+                category: ActorControlCategory::DirectorEvent { handler_id, event }
+            }) => {
+                assert_eq!(handler_id, instance.content_director_id);
+                assert_eq!(actor, first);
+                events.push(event);
+            }
+            ServerZoneIpcData::PrepareZoning { warp_type: WarpType::Event, param_7: 1, unk1: 2, .. } if actor == first => {
+                assert!(!pushed_position);
+                prepared = true;
+            }
+            ServerZoneIpcData::ActorSetPos(p) if actor == first => {
+                assert!(prepared);
+                assert!(matches!(p.warp_type, WarpType::Event));
+                assert_eq!(p.warp_type_arg, 2);
+                assert_eq!((p.position, p.rotation), respawn);
+                pushed_position = true;
+            }
+            ServerZoneIpcData::ActorControlSelf(ActorControlSelf {
+                category: ActorControlCategory::ZoneIn { warp_finish_anim: 0, raise_anim: 0, unk1: 0 }
+            }) if actor == first => {
+                assert!(pushed_position);
+                assert!(!matches!(events.last(), Some(DirectorEvent::DutyRecommence { .. })));
+                confirmed += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(pushed_position);
+    assert_eq!(confirmed, 1);
+    assert!(matches!(events.as_slice(), [
+        DirectorEvent::PartyWipe { arg1: 0, .. },
+        DirectorEvent::Unknown { id: 0x80000029, .. },
+        DirectorEvent::Unknown { id: 0x40000013, .. },
+        DirectorEvent::Unknown { id: 0x4000000F, arg1: 7097, .. },
+        DirectorEvent::Unknown { id: 0x40000011, .. },
+        DirectorEvent::DutyRecommence { arg1: 7097, .. },
+    ]), "{events:?}");
+}
+
+#[test]
+fn arena_falls_set_zero_hp_and_trigger_wipe_before_first_pull() {
+    let (mut instance, _, first) = actors();
+    let second = ObjectId(3);
+    instance.insert_empty_actor(second);
+    let common = instance.find_actor_mut(second).unwrap().get_common_spawn_mut();
+    common.health_points = 1000;
+    common.max_health_points = 1000;
+    instance.duty_commenced = true;
+    instance.content_director_id = HandlerId(0x80037586);
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let now = Instant::now();
+
+    // FallFromArena 进入的就是这条击杀路径，两个玩家坠落前都还满血。
+    crate::server::action::kill_actor(network.clone(), &mut instance, first);
+    let player = instance.find_actor(first).unwrap().get_common_spawn();
+    assert_eq!(player.health_points, 0);
+    assert_eq!(player.mode, kawari::common::CharacterMode::Dead);
+    assert!(super::super::duty_wipe::advance(&network, &mut instance, now));
+
+    crate::server::action::kill_actor(network.clone(), &mut instance, second);
+    instance.duty_completed = true;
+    assert!(super::super::duty_wipe::advance(&network, &mut instance, now));
+    assert!(instance.duty_wipe.is_none());
+    instance.duty_completed = false;
+    assert!(!super::super::duty_wipe::advance(&network, &mut instance, now));
+    assert!(instance.duty_wipe.is_some());
+}
+
+#[test]
+fn encounter_damage_modifiers_apply_by_type_and_clear_with_status() {
+    use crate::server::{action::{action_damage_modifiers, apply_target_player_mitigation}, actor::EncounterDamageModifier};
+
+    let (mut instance, source, player) = actors();
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let target = instance.find_actor(player);
+    let magic_base = apply_target_player_mitigation(1000, target, DamageType::Magic);
+    let physical_base = apply_target_player_mitigation(1000, target, DamageType::Slashing);
+    assert!(magic_base > 0 && physical_base > 0);
+    let tasks = [
+        authoring::ScriptTask::Apply { actor: player, id: 18, source, stacks: 1, duration: 9.0, token: 1 },
+        authoring::ScriptTask::SetPlayerDamageModifier {
+            actor: player, token: 2,
+            modifier: EncounterDamageModifier { kind: Some(DamageType::Magic), multiplier: 2.0, outgoing: false, status: Some(1) },
+        },
+        authoring::ScriptTask::SetPlayerDamageModifier {
+            actor: player, token: 3,
+            modifier: EncounterDamageModifier { kind: None, multiplier: 0.5, outgoing: true, status: Some(1) },
+        },
+        authoring::ScriptTask::SetPlayerDamageModifier {
+            actor: player, token: 4,
+            modifier: EncounterDamageModifier { kind: Some(DamageType::Physical), multiplier: 0.5, outgoing: false, status: None },
+        },
+    ];
+    for task in &tasks { authoring::execute(task, network.clone(), &mut instance); }
+    let target = instance.find_actor(player);
+    assert!((magic_base * 2..=magic_base * 2 + 1).contains(&apply_target_player_mitigation(1000, target, DamageType::Magic)));
+    assert_eq!(apply_target_player_mitigation(1000, target, DamageType::Slashing), physical_base / 2);
+    assert_eq!(action_damage_modifiers(target).apply_base_damage(1000), 500);
+    assert_eq!(action_damage_modifiers(target).snapshot_base_damage(1000), 1000);
+
+    crate::server::effect::remove_source_with_reason(&network, &mut instance, player, 18, source, "Expired").unwrap();
+    let target = instance.find_actor(player);
+    assert_eq!(apply_target_player_mitigation(1000, target, DamageType::Magic), magic_base);
+    assert_eq!(action_damage_modifiers(target).apply_base_damage(1000), 1000);
+    assert_eq!(apply_target_player_mitigation(1000, target, DamageType::Slashing), physical_base / 2);
+
+    instance.director.as_mut().unwrap().reset_encounter();
+    director_tick(network, Arc::new(Mutex::new(GameData::new())), &mut instance);
+    assert_eq!(apply_target_player_mitigation(1000, instance.find_actor(player), DamageType::Slashing), physical_base);
+}
+
+#[test]
+fn authored_skill_damage_sends_effect_then_confirmation_and_hp() {
+    let (mut instance, source, player) = actors();
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+    let mut state = crate::server::ClientState::default();
+    state.actor_allocator.reserve(source).unwrap();
+    network.lock().clients.insert(ClientId::default(), (crate::ClientHandle {
+        id: ClientId::default(), channel: sender, actor_id: player, content_id: 0, account_id: 0,
+    }, state));
+    authoring::execute(
+        &authoring::ScriptTask::Damage {
+            source, action: Some(29452), amount: 100, targets: vec![player], origin: Position::default(),
+        },
+        network,
+        &mut instance,
+    );
+    let packets: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).filter_map(|message| {
+        match message {
+            FromServer::PacketSegment(packet, _) => Some(packet.data),
+            _ => None,
+        }
+    }).collect();
+    let [ServerZoneIpcData::ActionEffect8(effect),
+        ServerZoneIpcData::EffectResultBasic { unk2, target_id, current_hp, .. },
+        ServerZoneIpcData::UpdateHpMpTp { hp, .. },
+        ..] = packets.as_slice() else {
+            panic!("缺少技能效果、目标确认或血量同步包");
+        };
+    assert_eq!(effect.header.action_id, 29452);
+    assert_eq!(effect.header.target_count, 1);
+    assert_eq!(effect.target_ids[0].object_id, player);
+    let TargetEffectKind::Damage { amount, .. } = effect.effects[0][0].0 else {
+        panic!("技能结果应包含伤害");
+    };
+    assert!((95..=105).contains(&amount));
+    let remaining_hp = 1_000 - amount;
+    assert_eq!((effect.header.global_sequence, player, remaining_hp, remaining_hp), (*unk2, *target_id, *current_hp, *hp));
+}
+
+#[test]
+fn enemy_auto_attack_confirms_lethal_damage_on_the_victim() {
+    let (mut instance, source, player) = actors();
+    instance.find_actor_mut(source).unwrap().get_common_spawn_mut().health_points = 600;
+    let common = instance.find_actor_mut(player).unwrap().get_common_spawn_mut();
+    common.health_points = 3_000;
+    common.max_health_points = 3_000;
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let (channel, mut receiver) = tokio::sync::mpsc::channel(32);
+    let mut state = crate::server::ClientState::default();
+    state.actor_allocator.reserve(source).unwrap();
+    network.lock().clients.insert(ClientId::default(), (crate::ClientHandle {
+        id: ClientId::default(), channel, actor_id: player, content_id: 0, account_id: 0,
+    }, state));
+
+    let mut lua = KawariLua::new();
+    lua.init(Arc::new(Mutex::new(GameData::default()))).unwrap();
+    crate::server::action::execute_enemy_action(
+        network, &mut instance, Arc::new(Mutex::new(lua)), source,
+        kawari::ipc::zone::ActionRequest {
+            action_id: 870,
+            action_type: ActionType::Action,
+            target: ObjectTypeId { object_id: player, object_type: ObjectTypeKind::None },
+            ..Default::default()
+        },
+        Some(9_000),
+    );
+    let packets: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).filter_map(|message| {
+        match message {
+            FromServer::PacketSegment(packet, actor) => Some((packet.data, actor)),
+            _ => None,
+        }
+    }).collect();
+    let [(ServerZoneIpcData::ActionEffect1(effect), effect_actor),
+        (ServerZoneIpcData::EffectResultBasic { unk2, target_id, current_hp: 0, .. }, result_actor),
+        (ServerZoneIpcData::UpdateHpMpTp { hp: 0, .. }, hp_actor), ..] = packets.as_slice() else {
+        panic!("普攻应先发送伤害和同序号确认，再同步零血量");
+    };
+    assert!(matches!(effect.effects[0].0, TargetEffectKind::Damage { amount: 3_000, .. }));
+    assert_eq!((*effect_actor, *result_actor, *hp_actor), (source, player, player));
+    assert_eq!((*unk2, *target_id), (effect.global_sequence, player));
+    assert_eq!(instance.find_actor(player).unwrap().get_common_spawn().health_points, 0);
+    assert_eq!(instance.find_actor(source).unwrap().get_common_spawn().health_points, 600);
+}
+
+#[test]
+fn enemy_auto_attack_waits_until_facing_the_latest_target_position() {
+    use super::super::npc_behavior::{acquire_target, npc_behavior};
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    let (mut instance, boss, player) = actors();
+    let mesh = crate::Navmesh::new(0, crate::NavmeshParams {
+        tile_width: 10.0, tile_height: 10.0, max_tiles: 1, max_polys: 1,
+        ..Default::default()
+    }, vec![]);
+    instance.navmesh = crate::Navmesh::from_existing(&mesh.write_to_buffer().unwrap()).unwrap();
+    let NetworkedActor::Npc {
+        spawn, state, navmesh_target, hate_list, timeline, timeline_position, auto_attack_damage, ..
+    } = instance.find_actor_mut(boss).unwrap() else { panic!("需要首领演员") };
+    timeline.autoattack_action_id = 870;
+    *timeline_position = kawari::common::ENEMY_AUTO_ATTACK_RATE * 2 - 1;
+    *auto_attack_damage = Some(100);
+    hate_list.insert(player, 1);
+    acquire_target(state, navmesh_target, spawn, player);
+
+    let game = Arc::new(Mutex::new(GameData::default()));
+    let mut scripts = KawariLua::new();
+    scripts.init(game.clone()).unwrap();
+    let lua = Arc::new(Mutex::new(scripts));
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let (channel, mut receiver) = tokio::sync::mpsc::channel(32);
+    let mut state = crate::server::ClientState::default();
+    state.actor_allocator.reserve(boss).unwrap();
+    network.lock().clients.insert(ClientId::default(), (crate::ClientHandle {
+        id: ClientId::default(), channel, actor_id: player, content_id: 0, account_id: 0,
+    }, state));
+
+    let mut tick = |instance: &mut Instance| {
+        npc_behavior(network.clone(), lua.clone(), game.clone(), instance);
+        std::iter::from_fn(|| receiver.try_recv().ok()).find_map(|message| match message {
+            FromServer::PacketSegment(packet, source) if source == boss => match packet.data {
+                ServerZoneIpcData::ActionEffect1(effect) if effect.action_id == 870 => Some(effect),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+
+    let hp = |instance: &Instance| instance.find_actor(player).unwrap().get_common_spawn().health_points;
+    let rotation = |instance: &Instance| instance.find_actor(boss).unwrap().get_common_spawn().rotation;
+    for (position, facing) in [(Vec3::X * 3., FRAC_PI_4), (-Vec3::X * 3., 0.),
+        (-Vec3::X * 3., -FRAC_PI_4), (-Vec3::X * 3., -FRAC_PI_2)]
+    {
+        instance.find_actor_mut(player).unwrap().get_common_spawn_mut().position = Position(position);
+        assert!(tick(&mut instance).is_none());
+        assert!((rotation(&instance) - facing).abs() < 0.001);
+        assert_eq!(hp(&instance), 1_000);
+    }
+
+    let effect = tick(&mut instance).expect("朝向到位后的下一 Tick 应发出已到期的普攻");
+    assert_eq!(effect.animation_target_id.object_id, player);
+    assert!((effect.rotation + FRAC_PI_2).abs() < 0.001);
+    let after_first_hit = hp(&instance);
+    assert!((895..=905).contains(&after_first_hit));
+    for _ in 0..7 {
+        assert!(tick(&mut instance).is_none());
+        assert_eq!(hp(&instance), after_first_hit);
+    }
+    assert!(tick(&mut instance).is_some());
+}
+
+#[test]
+fn losing_aggro_preserves_duty_boss_hp_until_encounter_reset() {
+    use crate::{Navmesh, NavmeshParams};
+
+    let network = Arc::new(Mutex::new(NetworkState::default()));
+    let game_data = Arc::new(Mutex::new(GameData::default()));
+    let lua = Arc::new(Mutex::new(KawariLua::new()));
+    for has_navmesh in [false, true] {
+        let (mut instance, boss, player) = actors();
+        if has_navmesh {
+            let mesh = Navmesh::new(0, NavmeshParams {
+                tile_width: 10.0, tile_height: 10.0, max_tiles: 1, max_polys: 1,
+                ..Default::default()
+            }, vec![]);
+            instance.navmesh = Navmesh::from_existing(&mesh.write_to_buffer().unwrap()).unwrap();
+        }
+        instance.director.as_mut().unwrap().bosses.insert(1, DirectorBoss {
+            state: DirectorBossState::Aggro, actor_id: boss, wall_id: 0, line_id: 0, place_name: 0,
+        });
+        let baseline = instance.find_actor(boss).unwrap().clone();
+        instance.director.as_mut().unwrap().runtime.initial_bosses.insert(boss, baseline);
+        let NetworkedActor::Npc { state, navmesh_target, spawn, hate_list, .. } =
+            instance.find_actor_mut(boss).unwrap() else { panic!("需要首领演员") };
+        *state = NpcState::Hate;
+        *navmesh_target = Some(player);
+        spawn.common.health_points = 400;
+        spawn.common.position = Position(Vec3::X);
+        hate_list.insert(player, 100);
+        instance.find_actor_mut(player).unwrap().get_common_spawn_mut().health_points = 0;
+
+        super::super::npc_behavior::npc_behavior(network.clone(), lua.clone(), game_data.clone(), &mut instance);
+
+        let NetworkedActor::Npc { navmesh_target, spawn, .. } = instance.find_actor(boss).unwrap()
+            else { panic!("脱仇后应保留首领演员") };
+        assert_eq!(*navmesh_target, None);
+        assert_eq!(spawn.common.health_points, 400);
+        assert_eq!(spawn.common.position, Position(Vec3::X));
+        restore_boss(network.clone(), &mut instance, boss);
+        let restored = instance.find_actor(boss).unwrap().get_common_spawn();
+        assert_eq!(restored.health_points, 1_000);
+        assert_eq!(restored.position, Position::default());
+    }
 }
 
 fn pending(instance: &Instance, source: ObjectId) -> PendingAoe {
@@ -477,9 +1056,10 @@ fn tower_failure_and_sharing_use_current_positions() {
             .health_points,
         500
     );
-    instance.insert_empty_actor(ObjectId(3));
+    let second = ObjectId(3);
+    instance.insert_empty_actor(second);
     let p = instance
-        .find_actor_mut(ObjectId(3))
+        .find_actor_mut(second)
         .unwrap()
         .get_common_spawn_mut();
     p.health_points = 1000;
@@ -489,22 +1069,9 @@ fn tower_failure_and_sharing_use_current_positions() {
     a.rules.split = true;
     a.rules.min_players = 2;
     resolve_aoe(network, &mut instance, a);
-    assert_eq!(
-        instance
-            .find_actor(player)
-            .unwrap()
-            .get_common_spawn()
-            .health_points,
-        400
-    );
-    assert_eq!(
-        instance
-            .find_actor(ObjectId(3))
-            .unwrap()
-            .get_common_spawn()
-            .health_points,
-        900
-    );
+    let hp = |id| instance.find_actor(id).unwrap().get_common_spawn().health_points;
+    assert!((395..=405).contains(&hp(player)));
+    assert!((895..=905).contains(&hp(second)));
 }
 
 #[test]
@@ -634,16 +1201,16 @@ fn astrologian_mitigation_reduces_normal_hits_until_the_statuses_expire() {
 
     for status in [3890, 2717, 849, 3896] {
         gain_effect_instance(network.clone(), &mut instance, player, status, 0, 8.0, player, false);
-        assert_eq!(hit(&mut instance, false), 90, "状态 {status}");
+        assert!((85..=94).contains(&hit(&mut instance, false)), "状态 {status}");
         remove_effect_instance(network.clone(), &mut instance, player, status).unwrap();
     }
     for status in [849, 3896] {
         gain_effect_instance(network.clone(), &mut instance, player, status, 0, 8.0, player, false);
     }
-    assert_eq!(hit(&mut instance, false), 81);
+    assert!((76..=85).contains(&hit(&mut instance, false)));
     assert_eq!(hit(&mut instance, true), 100);
     crate::server::effect::expire_effects(&network, &mut instance, Instant::now() + Duration::from_secs(9));
-    assert_eq!(hit(&mut instance, false), 100);
+    assert!((95..=105).contains(&hit(&mut instance, false)));
 }
 
 #[test]
@@ -1036,14 +1603,7 @@ fn interrupted_damage_does_not_land_but_new_damage_does() {
     );
     let next = pending(&instance, source);
     resolve_aoe(network, &mut instance, next);
-    assert_eq!(
-        instance
-            .find_actor(player)
-            .unwrap()
-            .get_common_spawn()
-            .health_points,
-        900
-    );
+    assert!((895..=905).contains(&instance.find_actor(player).unwrap().get_common_spawn().health_points));
 }
 
 #[test]

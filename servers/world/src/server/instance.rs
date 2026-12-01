@@ -14,7 +14,7 @@ use crate::{
         action::{cancel_action, clear_action_cooldowns},
         actor::{NetworkedActor, NpcState},
         combat_state::PlayerCombatState,
-        director::DirectorData,
+        director::{AoeGuard, DirectorData},
         network::{DestinationNetwork, NetworkState},
         zone::Zone,
     },
@@ -24,7 +24,7 @@ use kawari::{
     common::{DistanceRange, ENTRANCE_CIRCLE_IDS, HandlerId, ObjectId, Position, Timeline},
     config::{FilesystemConfig, get_config},
     ipc::zone::{
-        ActionRequest, ActorControlCategory, Conditions, ServerZoneIpcSegment, SpawnNpc,
+        ActionRequest, ActorControlCategory, Condition, Conditions, ServerZoneIpcSegment, SpawnNpc,
         SpawnObject, SpawnPlayer, SpawnTreasure,
     },
 };
@@ -124,6 +124,11 @@ pub enum QueuedTaskData {
     },
     CastEnemyAction {
         request: ActionRequest,
+    },
+    ScriptHitConfirmation {
+        guard: AoeGuard,
+        global_sequence: u32,
+        target_index: u8,
     },
     /// Fade out a dead actor.
     DeadFadeOut {
@@ -233,6 +238,12 @@ impl PartialEq for QueuedTask {
 }
 
 #[derive(Default, Debug)]
+pub(super) struct DutySpawnPoints {
+    pub entry: Option<(Position, f32)>,
+    pub wipe: Option<(Position, f32)>,
+}
+
+#[derive(Default, Debug)]
 pub struct Instance {
     pub actors: HashMap<ObjectId, NetworkedActor>,
     pub navmesh: Navmesh,
@@ -257,6 +268,10 @@ pub struct Instance {
     pub commenced_actors: HashSet<ObjectId>,
     /// Set once the entrance barrier has been dropped, so it is never re-broadcast.
     pub duty_commenced: bool,
+    pub(super) duty_completed: bool,
+    pub(super) duty_started_at: Option<Instant>,
+    pub(super) duty_wipe: Option<super::duty_wipe::Wipe>,
+    pub(super) duty_spawn_points: DutySpawnPoints,
     /// Director handler id for this content (stored independently of `director`, which is None for
     /// unscripted content), used to broadcast the synchronized DutyCommence text/timer at the gate.
     pub content_director_id: HandlerId,
@@ -265,6 +280,11 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub(super) fn wake_encounter(&mut self) {
+        if let Some(director) = &mut self.director {
+            director.world_changed();
+        }
+    }
     pub fn new(id: u16, game_data: &mut GameData) -> Self {
         let mut instance = Instance {
             zone: Zone::load(game_data, id),
@@ -330,6 +350,23 @@ impl Instance {
             .all(|(id, _)| self.commenced_actors.contains(id))
     }
 
+    pub(super) fn party_cutscenes_finished(&self) -> bool {
+        if !self.duty_commenced || self.duty_wipe.is_some() {
+            return false;
+        }
+        let mut players = self.actors.iter().filter_map(|(id, actor)| match actor {
+            NetworkedActor::Player { conditions, watching_cutscene, .. } => {
+                Some(self.commenced_actors.contains(id)
+                    && !watching_cutscene
+                    && !conditions.has_condition(Condition::OccupiedInCutSceneEvent)
+                    && !conditions.has_condition(Condition::WatchingCutscene)
+                    && !conditions.has_condition(Condition::WatchingCutscene78))
+            }
+            _ => None,
+        });
+        players.next() == Some(true) && players.all(|ready| ready)
+    }
+
     pub fn find_actor_mut(&mut self, id: ObjectId) -> Option<&mut NetworkedActor> {
         self.actors.get_mut(&id)
     }
@@ -355,7 +392,13 @@ impl Instance {
                 timeline_position: 0,
                 hate_list: HashMap::new(),
                 currently_invulnerable: false,
+                show_in_enemy_list: true,
                 ai_paused: false,
+                auto_attack_enabled: true,
+                next_auto_attack_tick: None,
+                auto_attack_damage: None,
+                auto_attack_range: None,
+                engage_range: None,
                 targetable: true,
                 visible: true,
                 cast_locked: false,
@@ -393,6 +436,7 @@ impl Instance {
             return;
         }
 
+        self.wake_encounter();
         self.actors.insert(
             actor_id,
             NetworkedActor::Player {
@@ -401,6 +445,7 @@ impl Instance {
                 teleport_query: TeleportQuery::default(),
                 distance_range: DistanceRange::Normal,
                 conditions: Conditions::default(),
+                watching_cutscene: false,
                 executing_gimmick_jump: false,
                 inside_instance_exit: false,
                 parameters: BaseParameters::default(),
@@ -411,6 +456,7 @@ impl Instance {
                 combo_sequence: 0,
                 hated_by: HashMap::new(),
                 last_enmity_sent: Default::default(),
+                encounter_damage: Default::default(),
             },
         );
     }
@@ -439,6 +485,7 @@ impl Instance {
             from_actor_id,
             data,
         });
+        super::TASK_QUEUE_WAKE.notify_one();
     }
 
     /// Finds all tasks relevant to a given actor.

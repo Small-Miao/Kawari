@@ -8,8 +8,7 @@ pub(super) mod external;
 mod tests;
 #[cfg(test)]
 mod native_tests;
-use runtime::AoeGuard;
-pub use runtime::{EncounterRuntime, StatusChange};
+pub use runtime::{AoeGuard, EncounterRuntime, StatusChange};
 
 use std::{
     collections::HashMap,
@@ -27,7 +26,7 @@ use kawari::{
     ipc::zone::{
         ActionEffect1, ActionEffect8, ActionEffectHeader, ActionType, ActorControlCategory,
         ActorControlSelf, BattleNpcSubKind, CharacterDataFlag, CommonSpawn, DamageElement,
-        DamageKind, DamageType, DisplayFlag, ObjectKind, ServerZoneIpcData, ServerZoneIpcSegment,
+        DamageKind, DamageType, DisplayFlag, EffectResult, ObjectKind, ServerZoneIpcData, ServerZoneIpcSegment,
         SpawnNpc, TargetEffect, TargetEffectKind,
     },
 };
@@ -57,17 +56,20 @@ fn validate_seconds(seconds: f32) -> mlua::Result<()> {
 
 /// 仅实际成功的伤害路径可以打开木桩门控，挑衅和感知仇恨不能开场。
 pub fn notify_attack_hit(instance: &mut Instance, source: ObjectId, target: ObjectId, damage: u32) {
-    if damage == 0
-        || !matches!(
-            instance.find_actor(source),
-            Some(NetworkedActor::Player { .. })
-        )
+    if instance.duty_wipe.is_some() || instance.duty_completed || damage == 0
+        || !matches!(instance.find_actor(source), Some(NetworkedActor::Player { spawn, .. }) if spawn.common.health_points > 0)
     {
         return;
     }
-    if let Some(director) = &mut instance.director
-        && director.runtime.hit_trigger == Some(target)
-    {
+    let Some(director) = &instance.director else { return };
+    if director.runtime.hit_trigger != Some(target) { return; }
+    let range_armed = matches!(instance.find_actor(target), Some(NetworkedActor::Npc { engage_range: Some(_), .. }));
+    if director.runtime.requires_damage {
+        if !range_armed || instance.party_cutscenes_finished() {
+            engage_script_boss(instance, target, source);
+        }
+    } else if !range_armed {
+        let director = instance.director.as_mut().unwrap();
         director.runtime.hit_trigger = None;
         director.start_battle();
     }
@@ -328,6 +330,7 @@ pub enum LuaDirectorTask {
     SpawnScriptActor(scripted::ScriptActor),
     ArmHitTrigger(ObjectId),
     ArmDamageTrigger(ObjectId),
+    BroadcastAggro { boss: ObjectId, target: ObjectId },
     HideEObj {
         base_id: u32,
     },
@@ -968,6 +971,7 @@ impl UserData for LuaDirector {
             "move_actor",
             |lua, this, (actor, position, rotation): (u32, Value, f32)| {
                 let position: Position = lua.from_value(position)?;
+                this.record_pose(actor, position, rotation);
                 this.tasks.push(LuaDirectorTask::MoveActor {
                     actor_id: ObjectId(actor),
                     position,
@@ -1398,7 +1402,10 @@ impl UserData for LuaDirector {
                 };
                 let rotation = this.actor(actor).map(|a| a.rotation).unwrap_or(0.0);
                 this.tasks.push(LuaDirectorTask::ResolveAoe(PendingAoe {
-                    rules: Default::default(),
+                    rules: scripted::HitRules {
+                        targets: Some(Vec::new()),
+                        ..Default::default()
+                    },
                     guard: None,
                     completes_cast: false,
                     cast_token: None,
@@ -1584,6 +1591,12 @@ fn position_table(lua: &Lua, pos: Position) -> mlua::Result<Table> {
 }
 
 impl LuaDirector {
+    fn record_pose(&mut self, actor_id: u32, position: Position, rotation: f32) {
+        if let Some(actor) = self.actors.iter_mut().find(|a| a.id.0 == actor_id) {
+            actor.position = position;
+            actor.rotation = rotation;
+        }
+    }
     /// Look up an actor snapshot by id.
     fn actor(&self, actor_id: u32) -> Option<&ActorSnapshot> {
         self.actors.iter().find(|a| a.id.0 == actor_id)
@@ -1776,6 +1789,7 @@ impl DirectorData {
     }
 
     pub fn gimmick_accessor(&mut self, actor_id: ObjectId, object_id: ObjectId, id: u32, params: &[i32]) {
+        self.record_input();
         if let Some(controller) = &mut self.external {
             controller.event(serde_json::json!({"kind":"gimmick","actor":actor_id.0,"object":object_id.0,"id":id,"params":params})); return;
         }
@@ -1799,6 +1813,7 @@ impl DirectorData {
     }
 
     pub fn event_action_cast(&mut self, actor_id: ObjectId, target: ObjectId) {
+        self.record_input();
         if let Some(controller) = &mut self.external {
             controller.event(serde_json::json!({"kind":"event_action","actor":actor_id.0,"target":target.0})); return;
         }
@@ -1822,6 +1837,7 @@ impl DirectorData {
     }
 
     pub fn on_actor_death(&mut self, bnpc_id: u32, position: Position, actor_id: ObjectId) {
+        self.record_input();
         if self.runtime.active_casts.get(&actor_id).is_some_and(|c| c.application.is_some()) {
             self.report_cast(actor_id, false);
             self.runtime.cancel_actor(actor_id);
@@ -1904,6 +1920,9 @@ impl DirectorData {
     }
 
     fn apply_lua_director(&mut self, lua: LuaDirector) {
+        if !lua.tasks.is_empty() || !lua.pending_schedule.is_empty() || self.data != lua.data || self.flag != lua.flag {
+            external::ENCOUNTER_WAKE.notify_one();
+        }
         if self.data != lua.data || self.flag != lua.flag {
             self.flag = lua.flag;
             self.data = lua.data;
@@ -1973,12 +1992,32 @@ impl DirectorData {
         // encounter tick has built the actor snapshot, so queries like `alive_players()` would see
         // nothing. The next `encounter_tick` runs it once the snapshot is ready.
         self.pending_battle_start = true;
+        self.world_changed();
+    }
+
+    pub(super) fn world_changed(&mut self) {
+        self.runtime.dirty = true;
+        external::ENCOUNTER_WAKE.notify_one();
+    }
+
+    fn record_input(&mut self) {
+        if let Some(start) = self.battle_started_at { self.elapsed_secs = start.elapsed().as_secs_f64(); }
+        self.world_changed();
     }
 
     /// 使旧轮次任务失效，排入状态清理和 Boss 恢复，再执行 onReset 的场景初始化。
     pub fn reset_encounter(&mut self) { self.reset_encounter_mode(true); }
 
+    pub(super) fn reset_after_wipe(&mut self) {
+        self.reset_encounter();
+        self.runtime.party_ready = false;
+        if let Some(controller) = &mut self.external {
+            controller.mark_duty_reset();
+        }
+    }
+
     fn reset_encounter_mode(&mut self, reinitialize: bool) {
+        self.world_changed();
         self.runtime.hit_trigger = None;
         self.runtime.cancel_all();
         self.runtime.status_changes.clear();
@@ -2055,6 +2094,7 @@ impl DirectorData {
     /// boss is dead, without each script having to track a "finished" flag. Frees the Lua registry
     /// values. Does NOT fire `onReset` or reopen the arena (the duty is over, not being retried).
     pub fn stop_timeline(&mut self) {
+        self.world_changed();
         if let Some(controller) = &mut self.external { controller.stop(); }
         self.release_script_statuses();
         for ((actor_id, id), source) in self.runtime.owned_effects.drain() {
@@ -2216,17 +2256,18 @@ impl DirectorData {
         let err = self.lua.0.scope(|scope| {
             let data = scope.create_userdata_ref_mut(&mut lua_director)?;
             let func: Function = self.lua.0.globals().get("onTick")?;
-            func.call::<()>((data, dt, t))?;
-            Ok(())
+            func.call::<Option<f64>>((data, dt, t))
         });
         self.apply_lua_director(lua_director);
-        if let Err(err) = err {
-            tracing::warn!("Error during onTick: {err:?}");
-        }
+        self.runtime.next_lua_tick = match err {
+            Ok(at) => at.filter(|at| at.is_finite() && *at > t),
+            Err(err) => { tracing::warn!("Error during onTick: {err:?}"); None }
+        };
     }
 
     /// Actually insert tasks to seal the boss wall.
     pub fn seal_boss_wall(&mut self, id: u32, place_name: u32) {
+        self.world_changed();
         if let Some(boss) = self.bosses.iter_mut().find(|x| x.1.wall_id == id) {
             self.tasks.push(LuaDirectorTask::LogMessage {
                 id: 2013,
@@ -2239,6 +2280,7 @@ impl DirectorData {
 
     /// Actually insert tasks to unseal the boss wall.
     pub fn unseal_boss_wall(&mut self, wall_id: u32, line_id: u32, place_name: u32) {
+        self.world_changed();
         self.tasks
             .push(LuaDirectorTask::HideEObj { base_id: wall_id });
         self.tasks
@@ -2250,6 +2292,7 @@ impl DirectorData {
     }
 
     pub fn on_actor_aggro(&mut self, id: u32) {
+        self.world_changed();
         // 木桩支持攻击、挑衅或感知开场，用户已确认这些触发方式均可。
         if !self.runtime.requires_damage && self
             .bosses
@@ -2289,6 +2332,7 @@ impl DirectorData {
     }
 
     pub fn on_gimmick_rect(&mut self, id: u32) {
+        self.record_input();
         if let Some(controller) = &mut self.external { controller.event(serde_json::json!({"kind":"gimmick_rect","id":id})); return; }
         let mut run_script = || {
             let mut lua_director = self.create_lua_director();
@@ -2329,6 +2373,7 @@ impl DirectorData {
     }
 
     pub fn variant_vote(&mut self, vote: u32) {
+        self.record_input();
         if let Some(controller) = &mut self.external { controller.event(serde_json::json!({"kind":"variant_vote","vote":vote})); return; }
         let mut run_script = || {
             let mut lua_director = self.create_lua_director();
@@ -2350,15 +2395,81 @@ impl DirectorData {
     }
 }
 
-/// Advance the encounter timeline for one high-frequency (~125ms) tick: fire due scheduled events
-/// and call `onTick`. Also performs a minimal wipe/reset check. Queued director task draining is
-/// done separately by `director_tick`.
-pub fn encounter_tick(instance: &mut Instance, now: Instant) {
-    if let Some(trigger) = instance
+fn engage_script_boss(instance: &mut Instance, boss: ObjectId, player: ObjectId) {
+    let Some(NetworkedActor::Npc { state, spawn, hate_list, navmesh_target, .. }) =
+        instance.find_actor(boss) else { return };
+    if *state == NpcState::Dead || spawn.common.health_points == 0 { return; }
+    let target = hate_list.iter()
+        .map(|(&id, &value)| (id, value))
+        .chain(std::iter::once((player, 1)))
+        .filter(|&(id, value)| value > 0 && instance.find_actor(id)
+            .and_then(NetworkedActor::common_spawn).is_some_and(|spawn| spawn.health_points > 0))
+        .min_by_key(|&(id, value)| super::enmity::rank(id, value, *navmesh_target))
+        .map_or(player, |(id, _)| id);
+    let Some(NetworkedActor::Npc { state, navmesh_target, spawn, hate_list, engage_range, ai_paused, .. }) =
+        instance.find_actor_mut(boss) else { return };
+    if engage_range.take().is_some() {
+        *ai_paused = false;
+    }
+    // 命中路径通常已按伤害与坦姿结算仇恨，开场只补足最低值。
+    let hate = hate_list.entry(player).or_default();
+    *hate = (*hate).max(1);
+    let changed = *state != NpcState::Hate || *navmesh_target != Some(target);
+    super::npc_behavior::acquire_target(state, navmesh_target, spawn, target);
+
+    let director = instance.director.as_mut().unwrap();
+    director.runtime.hit_trigger = None;
+    if changed {
+        director.tasks.push(LuaDirectorTask::BroadcastAggro { boss, target });
+    }
+    if let Some(key) = director.boss_key(boss) {
+        director.on_actor_aggro(key);
+    }
+    director.start_battle();
+}
+
+fn engage_nearby_bosses(instance: &mut Instance) {
+    if instance.duty_completed || instance.director.is_none() {
+        return;
+    }
+    let actors = &instance.actors;
+    let pulls: Vec<_> = actors
+        .iter()
+        .filter_map(|(id, actor)| {
+            let NetworkedActor::Npc { engage_range: Some(range), state, spawn, .. } = actor else {
+                return None;
+            };
+            if *state == NpcState::Dead || spawn.common.health_points == 0 {
+                return None;
+            }
+            let player = actors.iter().filter_map(|(player, actor)| {
+                if !matches!(actor, NetworkedActor::Player { .. })
+                    || actor.get_common_spawn().health_points == 0
+                {
+                    return None;
+                }
+                let distance = actor.position().0.distance(spawn.common.position.0);
+                (distance <= *range).then_some((*player, distance))
+            })
+            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.0.cmp(&b.0)))?;
+            Some((*id, player.0))
+        })
+        .collect();
+    for (boss, player) in pulls {
+        engage_script_boss(instance, boss, player);
+    }
+}
+
+fn check_pull(instance: &mut Instance, party_ready: bool) {
+    if party_ready {
+        engage_nearby_bosses(instance);
+    }
+    if instance.duty_wipe.is_none() && let Some(trigger) = instance
         .director
         .as_ref()
         .and_then(|d| d.runtime.hit_trigger.filter(|_| !d.runtime.requires_damage))
         && let Some(dummy) = instance.find_actor(trigger)
+        && !matches!(dummy, NetworkedActor::Npc { engage_range: Some(_), .. })
     {
         let engaged = dummy.npc_hate_list().is_some_and(|h| !h.is_empty())
             || instance.actors.iter().any(|(id, a)| {
@@ -2373,6 +2484,19 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
             d.start_battle();
         }
     }
+}
+
+pub(super) fn encounter_position_changed(instance: &mut Instance) {
+    if instance.director.is_none() { return; }
+    // 在位置提交时记录跨入触发圈，即使宿主仍在处理上一帧，随后离圈也不会丢失进战。
+    check_pull(instance, instance.party_cutscenes_finished());
+    instance.wake_encounter();
+}
+
+/// 在世界状态变化或计时到期时推进一次副本，并使用最新快照执行回调。
+pub fn encounter_tick(instance: &mut Instance, now: Instant) {
+    let party_ready = instance.party_cutscenes_finished();
+    check_pull(instance, party_ready);
     let effects = instance
         .actors
         .iter()
@@ -2380,6 +2504,7 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
         .collect();
     if let Some(director) = &mut instance.director {
         director.runtime.effects = effects;
+        director.runtime.party_ready = party_ready;
     }
     // C# 在首个快照中生成木桩和入场场景；不能等待木桩开战后才启动它。
     // Lua 的入场初始化已由 setup 同步执行，仍可在未开战时跳过轮询。
@@ -2438,10 +2563,100 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
         && living_bosses > 0
         && deaggroed_bosses == living_bosses;
 
-    // Build this tick's actor snapshot (players + npcs) before the mutable director borrow, so Lua
-    // position/hp queries during `onTick`/scheduled callbacks read a consistent picture.
+    let snapshot = encounter_actor_snapshot(instance, &boss_ids);
+
+    let Some(director) = &mut instance.director else {
+        return;
+    };
+    director.current_actors = snapshot;
+
+    // No players / full wipe are unambiguous — reset immediately. Deaggro keys off the boss hate
+    // list, which the NPC leash logic can briefly clear and refill (a flicker), so require it to
+    // hold for a short grace before resetting, to avoid wiping the timeline mid-fight.
+    if no_players || wipe {
+        // 入场加载尚未完成时不创建宿主，也不反复重置未开战的实例。
+        if running {
+            director.reset_encounter();
+        }
+        return;
+    }
+    if running && deaggro {
+        let since = *director.deaggro_since.get_or_insert(now);
+        if now.saturating_duration_since(since).as_secs_f64() >= 2.0 {
+            director.reset_encounter();
+            return;
+        }
+    } else {
+        director.deaggro_since = None;
+    }
+
+    // Fire the deferred onBattleStart now that the snapshot (`current_actors`) is populated, so the
+    // script's queries (`alive_players()` etc.) see the players. Runs before the first onTick.
+    if director.pending_battle_start {
+        director.runtime.reset_bosses = director
+            .current_actors
+            .iter()
+            .filter(|a| a.is_boss && a.alive())
+            .map(|a| a.id)
+            .collect();
+        director.pending_battle_start = false;
+        director.run_lifecycle_callback("onBattleStart");
+    }
+
+    director.dispatch_status_changes();
+    director.encounter_advance(now);
+}
+
+/// 返回当前战斗最早的脚本截止时间。
+fn script_deadline(d: &DirectorData) -> Option<Instant> {
+    if let Some(controller) = &d.external { return controller.script_deadline(d.battle_started_at); }
+    let start = d.battle_started_at?;
+    d.scheduler.iter().map(|e| e.at_secs).chain(d.runtime.next_lua_tick)
+        .filter_map(|t| start.checked_add(Duration::try_from_secs_f64(t).ok()?)).min()
+}
+
+pub(super) fn drive_encounter(
+    network: &Arc<Mutex<NetworkState>>, game: &Arc<Mutex<GameData>>, instance: &mut Instance, now: Instant,
+) -> (Vec<PendingAoe>, Option<Instant>) {
+    let mut aoes = Vec::new();
+    if instance.director.is_none() { return (aoes, None); }
+    if super::duty_wipe::advance(network, instance, now) {
+        let d = instance.director.as_mut().unwrap();
+        // 回包只提交当前批次。由外部事件或截止时间决定是否再向宿主发送一帧。
+        if d.external.is_some() { d.advance_external_frame(now, true); }
+        if !d.tasks.is_empty() {
+            aoes.extend(director_tick(network.clone(), game.clone(), instance));
+        }
+        let d = instance.director.as_mut().unwrap();
+        let available = d.external.as_ref().is_none_or(|c| c.can_send());
+        let due = script_deadline(d).is_some_and(|at| at <= now);
+        let deaggro = d.deaggro_since.is_some_and(|at| now >= at + Duration::from_secs(2));
+        let input = d.external.as_ref().is_some_and(|c| c.has_input());
+        if available && (d.runtime.dirty || d.pending_battle_start || input || due || deaggro) {
+            d.runtime.dirty = false;
+            encounter_tick(instance, now);
+            if !instance.director.as_ref().unwrap().tasks.is_empty() {
+                aoes.extend(director_tick(network.clone(), game.clone(), instance));
+            }
+        }
+    }
+    let d = instance.director.as_ref().unwrap();
+    let wipe = instance.duty_wipe.as_ref().map(|w| w.deadline());
+    let mut next = wipe;
+    if instance.duty_wipe.is_none() || matches!(instance.duty_wipe, Some(super::duty_wipe::Wipe::Restored { .. })) {
+        let reply = d.external.as_ref().and_then(|c| c.reply_deadline());
+        let deaggro = d.deaggro_since.filter(|_| d.external.as_ref().is_none_or(|c| c.can_send()))
+            .map(|at| at + Duration::from_secs(2));
+        let live = instance.actors.values().any(|actor| matches!(actor, NetworkedActor::Player { spawn, .. } if spawn.common.health_points > 0));
+        let script = if live { script_deadline(d) } else { None };
+        next = next.into_iter().chain(reply).chain(script).chain(deaggro).min();
+    }
+    (aoes, next)
+}
+
+fn encounter_actor_snapshot(instance: &Instance, boss_ids: &[ObjectId]) -> Vec<ActorSnapshot> {
     let boss_set: std::collections::HashSet<ObjectId> = boss_ids.iter().copied().collect();
-    let snapshot: Vec<ActorSnapshot> = instance
+    instance
         .actors
         .iter()
         .filter_map(|(id, actor)| match actor {
@@ -2490,48 +2705,7 @@ pub fn encounter_tick(instance: &mut Instance, now: Instant) {
             }),
             _ => None,
         })
-        .collect();
-
-    let Some(director) = &mut instance.director else {
-        return;
-    };
-    director.current_actors = snapshot;
-
-    // No players / full wipe are unambiguous — reset immediately. Deaggro keys off the boss hate
-    // list, which the NPC leash logic can briefly clear and refill (a flicker), so require it to
-    // hold for a short grace before resetting, to avoid wiping the timeline mid-fight.
-    if no_players || wipe {
-        // 入场加载尚未完成时不创建宿主，也不反复重置未开战的实例。
-        if running {
-            director.reset_encounter();
-        }
-        return;
-    }
-    if running && deaggro {
-        let since = *director.deaggro_since.get_or_insert(now);
-        if now.saturating_duration_since(since).as_secs_f64() >= 2.0 {
-            director.reset_encounter();
-            return;
-        }
-    } else {
-        director.deaggro_since = None;
-    }
-
-    // Fire the deferred onBattleStart now that the snapshot (`current_actors`) is populated, so the
-    // script's queries (`alive_players()` etc.) see the players. Runs before the first onTick.
-    if director.pending_battle_start {
-        director.runtime.reset_bosses = director
-            .current_actors
-            .iter()
-            .filter(|a| a.is_boss && a.alive())
-            .map(|a| a.id)
-            .collect();
-        director.pending_battle_start = false;
-        director.run_lifecycle_callback("onBattleStart");
-    }
-
-    director.dispatch_status_changes();
-    director.encounter_advance(now);
+        .collect()
 }
 
 /// Perform any queued director tasks. Returns the AoEs that need to be resolved on a precise timer
@@ -2543,12 +2717,6 @@ pub fn director_tick(
 ) -> Vec<PendingAoe> {
     let tasks = if let Some(director) = &mut instance.director {
         std::mem::take(&mut director.tasks)
-    } else {
-        return Vec::new();
-    };
-
-    let mut bosses = if let Some(director) = &instance.director {
-        director.bosses.clone()
     } else {
         return Vec::new();
     };
@@ -2661,12 +2829,20 @@ pub fn director_tick(
                 }
             }
             LuaDirectorTask::SpawnScriptActor(actor) => {
-                scripted::spawn(instance, &gamedata, actor, &mut bosses);
+                scripted::spawn(instance, &gamedata, actor);
+                if actor.engage_range.is_some() { instance.wake_encounter(); }
             }
             LuaDirectorTask::ArmHitTrigger(actor) | LuaDirectorTask::ArmDamageTrigger(actor) => {
                 let runtime = &mut instance.director.as_mut().unwrap().runtime;
                 runtime.hit_trigger = Some(*actor);
                 runtime.requires_damage = matches!(task, LuaDirectorTask::ArmDamageTrigger(_));
+                instance.wake_encounter();
+            }
+            LuaDirectorTask::BroadcastAggro { boss, target } => {
+                if matches!(instance.find_actor(*boss), Some(NetworkedActor::Npc { state: NpcState::Hate, spawn, .. })
+                    if spawn.common.target_id.object_id == *target && spawn.common.health_points > 0) {
+                    super::npc_behavior::broadcast_aggro(&mut network.lock(), instance, *boss, *target);
+                }
             }
             LuaDirectorTask::HideEObj { base_id } => {
                 let Some(actor_id) = instance.find_object_by_eobj_id(*base_id) else {
@@ -2872,14 +3048,12 @@ pub fn director_tick(
             }
             LuaDirectorTask::ResetEncounter => {
                 instance.director.as_mut().unwrap().reset_encounter();
-                bosses = instance.director.as_ref().unwrap().bosses.clone();
                 break;
             }
             LuaDirectorTask::StopEncounter { reason } => {
                 let director=instance.director.as_mut().unwrap();
                 director.reset_encounter_mode(false);
                 director.vars.insert("timeline.state".into(),EncounterVar::Str(reason.clone()));
-                bosses=director.bosses.clone();
                 break;
             }
             LuaDirectorTask::SetResetOnDeaggro { enabled } => {
@@ -2972,7 +3146,7 @@ pub fn director_tick(
 
                     let actor_id = ObjectId(fastrand::u32(..));
                     instance.insert_npc(actor_id, npc);
-                    bosses.insert(
+                    instance.director.as_mut().unwrap().bosses.insert(
                         *bnpc_id,
                         DirectorBoss {
                             state: DirectorBossState::Open,
@@ -3037,7 +3211,7 @@ pub fn director_tick(
                     {
                         *state = NpcState::Stay;
                     }
-                    bosses.insert(
+                    instance.director.as_mut().unwrap().bosses.insert(
                         *base_id,
                         DirectorBoss {
                             state: DirectorBossState::Open,
@@ -3114,6 +3288,7 @@ pub fn director_tick(
                 );
             }
             LuaDirectorTask::CompleteDuty {} => {
+                instance.duty_completed = true;
                 let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::ActorControlSelf(
                     ActorControlSelf {
                         category: ActorControlCategory::DirectorEvent {
@@ -3192,7 +3367,7 @@ pub fn director_tick(
                 }
             }
             LuaDirectorTask::DespawnActor { actor_id } => {
-                bosses.retain(|_, boss| boss.actor_id != *actor_id);
+                instance.director.as_mut().unwrap().bosses.retain(|_, boss| boss.actor_id != *actor_id);
                 instance.director.as_mut().unwrap().report_cast(*actor_id, false);
                 let runtime = &mut instance.director.as_mut().unwrap().runtime;
                 runtime.initial_bosses.remove(actor_id);
@@ -3234,10 +3409,12 @@ pub fn director_tick(
                     .unwrap_or(0.0);
 
                 let runtime = &mut instance.director.as_mut().unwrap().runtime;
+                let started = Instant::now();
                 runtime.active_casts.insert(*source_id, runtime::ActiveCast {
                     application: *application,
                     token: runtime.casts[source_id].0,
-                    expires: Instant::now() + Duration::from_secs_f32(*cast_time),
+                    expires: started + Duration::from_secs_f32(*cast_time),
+                    omen_at: started + Duration::from_millis(u64::from(*omen_delay) * 100),
                     action: *action_id, spell: spell_id.unwrap_or(*action_id as u16),
                     rotation, target: *target_id, position: cast_position.unwrap_or(position),
                 });
@@ -3293,7 +3470,11 @@ pub fn director_tick(
                         .omen_sources
                         .insert(caster, pending.source_id);
                 }
-                pending_aoes.push(pending);
+                if pending.delay <= 0.0 {
+                    resolve_aoe(network.clone(), instance, pending);
+                } else {
+                    pending_aoes.push(pending);
+                }
             }
             LuaDirectorTask::OmenCast {
                 caster_id,
@@ -3515,6 +3696,8 @@ pub fn director_tick(
                     ai_paused,
                     navmesh_target,
                     navmesh_path,
+                    navmesh_path_lerp,
+                    last_position,
                     ..
                 }) = instance.find_actor_mut(*actor_id)
                 {
@@ -3523,6 +3706,8 @@ pub fn director_tick(
                         // Stop it mid-chase; it keeps its hate list and re-acquires on resume.
                         *navmesh_target = None;
                         navmesh_path.clear();
+                        *navmesh_path_lerp = 0.0;
+                        *last_position = None;
                     }
                 }
             }
@@ -3531,10 +3716,13 @@ pub fn director_tick(
                 position,
                 rotation,
             } => {
+                let recheck = instance.find_actor(*actor_id).is_some_and(|a| a.position() != *position && matches!(
+                    a, NetworkedActor::Player { .. } | NetworkedActor::Npc { engage_range: Some(_), .. }));
                 if let Some(common) = instance.find_actor_mut(*actor_id).and_then(NetworkedActor::common_spawn_mut) {
                     common.position = *position;
                     common.rotation = *rotation;
                 }
+                if recheck { encounter_position_changed(instance); }
                 let mut network = network.lock();
                 network.send_in_range_inclusive_instance(
                     *actor_id,
@@ -3687,7 +3875,7 @@ pub fn director_tick(
     }
 
     if let Some(director) = &mut instance.director {
-        director.bosses = bosses;
+        if !director.tasks.is_empty() { external::ENCOUNTER_WAKE.notify_one(); }
     }
 
     // 开战前保存脚本配置完成后的 Boss 状态，战斗中不覆盖快照。
@@ -3778,6 +3966,40 @@ fn send_single_effect(
     );
 }
 
+pub(super) fn confirm_script_hit(
+    network: Arc<Mutex<NetworkState>>,
+    instance: &mut Instance,
+    target: ObjectId,
+    guard: AoeGuard,
+    global_sequence: u32,
+    target_index: u8,
+) {
+    if !instance.director.as_ref().is_some_and(|director| director.runtime.valid(guard, target, target)) {
+        return;
+    }
+    let Some(actor) = instance.find_actor(target) else { return; };
+    let spawn = actor.get_common_spawn();
+    let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::EffectResult(EffectResult {
+        count: 1,
+        global_sequence,
+        target_id: target,
+        health_points: spawn.health_points,
+        max_health_points: spawn.max_health_points,
+        resource_points: spawn.resource_points,
+        target_index,
+        classjob_id: spawn.class_job,
+        shield: actor.shield_percent(),
+        ..Default::default()
+    }));
+    network.lock().send_in_range_inclusive_instance(
+        target,
+        instance,
+        FromServer::PacketSegment(ipc, target),
+        DestinationNetwork::ZoneClients,
+    );
+    update_actor_hp_mp(network, instance, target);
+}
+
 /// Resolve a pending AoE at its precise activation time: snapshot each alive player's *current*
 /// position, hit those inside the shape for flat `damage`, push a damage number + enmity, and update
 /// HP. Called from a precise tokio timer (not the 8Hz tick) so the snapshot lands exactly on time —
@@ -3786,7 +4008,23 @@ pub fn resolve_aoe(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, a
     resolve_aoe_with_presentation(network, instance, aoe, true);
 }
 
-fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, aoe: PendingAoe, play_action: bool) {
+fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, mut aoe: PendingAoe, play_action: bool) {
+    let mut unapplied = std::mem::take(&mut aoe.rules.status_applications);
+    resolve_aoe_hits(network, instance, aoe, play_action, &mut unapplied);
+    if let Some(director) = &mut instance.director {
+        for (_, token) in unapplied {
+            director.reject_script_status(token);
+        }
+    }
+}
+
+fn resolve_aoe_hits(
+    network: Arc<Mutex<NetworkState>>,
+    instance: &mut Instance,
+    aoe: PendingAoe,
+    play_action: bool,
+    unapplied: &mut Vec<(ObjectId, u64)>,
+) {
     let visual = aoe.effect_source.unwrap_or(aoe.source_id);
     if !instance
         .find_actor(aoe.source_id)
@@ -3809,17 +4047,24 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         director.runtime.finish_omen(caster, token);
     }
     if aoe.completes_cast {
-        if !aoe
-            .cast_token
-            .is_some_and(|t| director.runtime.finish_cast(aoe.source_id, t))
-        {
+        let Some(token) = aoe.cast_token else { return; };
+        if !director.runtime.casts.get(&aoe.source_id).is_some_and(|cast| cast.0 == token) {
             return;
         }
+        director.report_cast(aoe.source_id, true);
+        director.runtime.finish_cast(aoe.source_id, token);
         if let Some(NetworkedActor::Npc { cast_locked, .. }) =
             instance.find_actor_mut(aoe.source_id)
         {
             *cast_locked = false;
         }
+    }
+
+    let cast_result = aoe.rules.cast_result.as_ref();
+    if let Some(result) = cast_result.filter(|result| result.animation_only) {
+        send_single_effect(network, instance, visual, visual, aoe.action_id,
+            scripted::action_continuation(aoe.action_id), None, result.animation_lock);
+        return;
     }
 
     // Find every alive player caught in the shape, reading positions *now*.
@@ -3956,6 +4201,11 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         if !failed && !punished && front.contains(target_id) {
             damage = aoe.rules.front_damage;
         }
+        // 普通命中对每个目标单独掷点。团灭惩罚和明确指定的无减伤伤害保持固定。
+        if damage != 0 && !failed && !punished && !aoe.rules.unmitigated {
+            let percent = fastrand::u64(95..=105);
+            damage = (u64::from(damage) * percent / 100).min(u64::from(u32::MAX)) as u32;
+        }
         if !failed && !punished && aoe.rules.falloff > 0.0 {
             let p = target.unwrap().position().0;
             let distance = ((p.x - origin.x).powi(2) + (p.z - origin.z).powi(2)).sqrt();
@@ -3966,6 +4216,9 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         } else {
             DamageType::Magic
         };
+        if let Some(source) = instance.find_actor(aoe.source_id) {
+            damage = (f64::from(damage) * source.encounter_damage_multiplier(None)).floor() as u32;
+        }
         if !aoe.rules.unmitigated && !failed && !punished {
             damage =
                 crate::server::action::apply_target_player_mitigation(damage, target, damage_type);
@@ -3979,14 +4232,22 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         if target.is_some_and(NetworkedActor::is_god_mode) {
             damage = 0;
         }
+        let displayed_damage = target.map_or(0, |actor| {
+            damage.min(actor.get_common_spawn().health_points)
+        });
         let effect = TargetEffect(TargetEffectKind::Damage {
             damage_kind: DamageKind::empty(),
-            damage_type,
+            // 脚本物理使用物理减伤规则，发包用客户端识别的斩击子类型。
+            damage_type: if damage_type == DamageType::Physical {
+                DamageType::Slashing
+            } else {
+                damage_type
+            },
             damage_element: DamageElement::Unaspected,
             bonus_percent: 0,
             unk3: 0,
             unk4: 0,
-            amount: damage,
+            amount: displayed_damage,
         });
 
         if let Some(target) = instance.find_actor_mut(*target_id) {
@@ -4037,6 +4298,9 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         let mut target_ids = [ObjectTypeId::default(); 8];
         for (i, (target, effect)) in capped.iter().enumerate() {
             effects[i][0] = *effect;
+            if cast_result.is_some_and(|result| result.continue_action) {
+                effects[i][1] = TargetEffect(scripted::action_continuation(aoe.action_id));
+            }
             target_ids[i] = *target;
         }
 
@@ -4051,7 +4315,7 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
                 .unwrap_or_default(),
             action_id: aoe.action_id,
             global_sequence,
-            animation_lock: 0.6,
+            animation_lock: cast_result.map_or(0.6, |result| result.animation_lock),
             spell_id: aoe.action_id as u16,
             rotation: aoe.rotation,
             action_type: ActionType::Action,
@@ -4074,13 +4338,15 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
         );
     }
 
-    // Retail order (verified vs capture): effect → **EffectResultBasic** → HP update. The
-    // `EffectResultBasic` (opcode 0x02FC, 24 bytes — NOT the 96-byte status `EffectResult`) is what
-    // confirms the hit: its `unk2` is the action's `global_sequence`, and the client matches that to
-    // the effect packet to mark the target confirmed. Without a matching sequence the client renders
-    // the effect as a **miss** even though HP changed (symptom: "HP 被减了但客户端显示失误").
-    for target_id in hit_players {
-        if let Some(actor) = instance.find_actor(target_id) {
+    // 通用命中立即确认。显式配置了确认时序的读条按效果包目标槽位发送完整确认。
+    let confirmation_delays = cast_result.and_then(|result| result.hp_confirmation_delays.as_ref());
+    for (target_index, target_id) in hit_players.into_iter().enumerate() {
+        if let Some(delays) = confirmation_delays.filter(|_| target_index < 8) {
+            let delay = delays[target_index.min(delays.len() - 1)];
+            let guard = instance.director.as_ref().unwrap().runtime.guard(target_id, target_id);
+            instance.insert_task(ClientId::default(), target_id, Duration::from_secs_f32(delay),
+                QueuedTaskData::ScriptHitConfirmation { guard, global_sequence, target_index: target_index as u8 });
+        } else if let Some(actor) = instance.find_actor(target_id) {
             let current_hp = actor.get_common_spawn().health_points;
             let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::EffectResultBasic {
                 unk1: 1,
@@ -4096,8 +4362,8 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
                 FromServer::PacketSegment(ipc, target_id),
                 DestinationNetwork::ZoneClients,
             );
+            update_actor_hp_mp(network.clone(), instance, target_id);
         }
-        update_actor_hp_mp(network.clone(), instance, target_id);
         if aoe.rules.death_status != 0
             && instance.find_actor(target_id).is_some_and(|a|
                 a.get_common_spawn().health_points == 0 && !a.is_god_mode())
@@ -4138,23 +4404,39 @@ fn resolve_aoe_with_presentation(network: Arc<Mutex<NetworkState>>, instance: &m
                 .find_actor(target_id)
                 .is_some_and(|a| a.get_common_spawn().health_points > 0)
         {
-            gain_effect_instance(
-                network.clone(),
-                instance,
-                target_id,
-                aoe.rules.status,
-                aoe.rules.status_param,
-                aoe.rules.status_duration,
-                aoe.source_id,
-                true,
-            );
-            instance
-                .director
-                .as_mut()
-                .unwrap()
-                .runtime
-                .owned_effects
-                .insert((target_id, aoe.rules.status), aoe.source_id);
+            if let Some(index) = unapplied.iter().position(|(actor, _)| *actor == target_id) {
+                let (_, token) = unapplied.swap_remove(index);
+                authoring::execute(
+                    &authoring::ScriptTask::Apply {
+                        actor: target_id,
+                        id: aoe.rules.status,
+                        source: aoe.source_id,
+                        stacks: aoe.rules.status_param,
+                        duration: aoe.rules.status_duration,
+                        token,
+                    },
+                    network.clone(),
+                    instance,
+                );
+            } else {
+                gain_effect_instance(
+                    network.clone(),
+                    instance,
+                    target_id,
+                    aoe.rules.status,
+                    aoe.rules.status_param,
+                    aoe.rules.status_duration,
+                    aoe.source_id,
+                    true,
+                );
+                instance
+                    .director
+                    .as_mut()
+                    .unwrap()
+                    .runtime
+                    .owned_effects
+                    .insert((target_id, aoe.rules.status), aoe.source_id);
+            }
         }
         if !failed
             && instance

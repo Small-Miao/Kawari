@@ -2,8 +2,8 @@
 use super::*;
 
 impl DirectorData {
-    pub fn timeline_command(&mut self, action: &str) -> String {
-        if self.external.is_some() { return self.controller_command(action); }
+    pub fn timeline_command(&mut self, action: &str, requester: Option<ObjectId>) -> String {
+        if self.external.is_some() { return self.controller_command(action, requester); }
         match action {
             "reset" => {
                 self.reset_encounter();

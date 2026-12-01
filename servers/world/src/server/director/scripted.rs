@@ -17,8 +17,12 @@ pub struct ScriptActor {
     pub animation_state: u8,
     pub display_flags: u32,
     pub targetable: bool,
+    pub show_in_enemy_list: bool,
     pub visible: bool,
     pub boss: bool,
+    pub auto_attack_damage: Option<u32>,
+    pub auto_attack_range: Option<f32>,
+    pub engage_range: Option<f32>,
     /// 仅从当前实例角色复制外观，不保存录像人物外观或身份。
     pub appearance_from: Option<ObjectId>,
 }
@@ -33,6 +37,7 @@ pub struct HitRules {
     pub front_damage: u32,
     pub targets: Option<Vec<ObjectId>>,
     pub animation_target: Option<ObjectId>,
+    pub cast_result: Option<CastResultPresentation>,
     pub split: bool,
     pub min_players: usize,
     pub max_players: Option<usize>,
@@ -44,6 +49,7 @@ pub struct HitRules {
     pub status: u16,
     pub status_duration: f32,
     pub status_param: u16,
+    pub status_applications: Vec<(ObjectId, u64)>,
     pub punish_status: u16,
     /// 仅在本次伤害确实致死时添加；无敌模式不会被附加禁止复活状态。
     pub death_status: u16,
@@ -55,6 +61,38 @@ pub struct HitStatus {
     pub duration: f32,
     pub limit: u16,
     pub stacks: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastResultPresentation {
+    pub delay: f32,
+    pub animation_lock: f32,
+    pub continue_action: bool,
+    pub animation_only: bool,
+    pub hp_confirmation_delays: Option<Vec<f32>>,
+}
+
+impl CastResultPresentation {
+    pub(super) fn from_lua(table: &Table) -> mlua::Result<Self> {
+        let result = Self {
+            delay: table.get("delay")?,
+            animation_lock: table.get("animation_lock")?,
+            continue_action: table.get("continue_action")?,
+            animation_only: table.get("animation_only")?,
+            hp_confirmation_delays: table.get("hp_confirmation_delays")?,
+        };
+        validate_seconds(result.delay)?;
+        validate_seconds(result.animation_lock)?;
+        if let Some(delays) = &result.hp_confirmation_delays {
+            if !(1..=8).contains(&delays.len()) || result.animation_only {
+                return Err(mlua::Error::runtime("HP 确认延时须包含 1 至 8 个伤害目标"));
+            }
+            for &delay in delays {
+                validate_seconds(delay)?;
+            }
+        }
+        Ok(result)
+    }
 }
 
 impl HitRules {
@@ -86,6 +124,7 @@ impl HitRules {
                 .get::<Option<Vec<u32>>>("targets")?
                 .map(|ids| ids.into_iter().map(ObjectId).collect()),
             animation_target: p.get::<Option<u32>>("target")?.map(ObjectId),
+            cast_result: None,
             split: p.get::<Option<bool>>("split")?.unwrap_or(false),
             min_players: p.get::<Option<usize>>("min_players")?.unwrap_or(0),
             max_players: p.get("max_players")?,
@@ -97,11 +136,25 @@ impl HitRules {
             status: p.get::<Option<u16>>("status")?.unwrap_or(0),
             status_duration: p.get::<Option<f32>>("status_duration")?.unwrap_or(0.0),
             status_param: p.get::<Option<u16>>("status_param")?.unwrap_or(0),
+            status_applications: p
+                .get::<Option<Vec<Table>>>("status_applications")?
+                .unwrap_or_default()
+                .iter()
+                .map(|entry| Ok((ObjectId(entry.get(1)?), entry.get(2)?)))
+                .collect::<mlua::Result<Vec<_>>>()?,
             punish_status: p.get::<Option<u16>>("punish_status")?.unwrap_or(0),
             death_status: p.get::<Option<u16>>("death_status")?.unwrap_or(0),
         };
         validate_seconds(r.status_duration)?;
         validate_seconds(r.first_status_duration)?;
+        let mut actors = std::collections::HashSet::new();
+        let mut applications = std::collections::HashSet::new();
+        if r.status_applications.iter().any(|(actor, token)| {
+            r.status == 0 || *token == 0 || !actors.insert(*actor) || !applications.insert(*token)
+                || !r.targets.as_ref().is_some_and(|victims| victims.contains(actor))
+        }) {
+            return Err(mlua::Error::runtime("命中附带状态的目标或施加身份无效"));
+        }
         if !r.falloff.is_finite()
             || r.falloff < 0.0
             || r.max_players.is_some_and(|max| max < r.min_players)
@@ -177,6 +230,17 @@ pub fn mitigate(
     damage
 }
 
+pub(super) fn action_continuation(action: u32) -> TargetEffectKind {
+    TargetEffectKind::ExecuteCombo {
+        sequence: 0,
+        unk2: 0,
+        unk3: 0,
+        unk4: 0,
+        unk5: 0x80,
+        action_id: action as u16,
+    }
+}
+
 fn ordained_action_effects(action: u32) -> Option<(TargetEffectKind, TargetEffectKind, f32)> {
     let effect = match action {
         18558 | 18559 | 18584 | 18858 | 18859 | 18860 | 19213 | 19214 => {
@@ -198,14 +262,7 @@ fn ordained_action_effects(action: u32) -> Option<(TargetEffectKind, TargetEffec
         _ => return None,
     };
     // 国服录像的两条效果依次为技能结果和携带本动作 ID 的 0x1B。
-    let continuation = TargetEffectKind::ExecuteCombo {
-        sequence: 0,
-        unk2: 0,
-        unk3: 0,
-        unk4: 0,
-        unk5: 0x80,
-        action_id: action as u16,
-    };
+    let continuation = action_continuation(action);
     let animation_lock = match action {
         18558 | 18559 | 18584 | 18858 | 18859 | 18860 => 3.1,
         _ => 1.1,
@@ -269,6 +326,7 @@ pub fn register<M: UserDataMethods<LuaDirector>>(methods: &mut M) {
         if !position.0.is_finite() || !rotation.is_finite() {
             return Err(mlua::Error::runtime("移动坐标和朝向必须为有限值"));
         }
+        this.record_pose(actor, position, rotation);
         this.tasks.push(LuaDirectorTask::SlideActor { actor_id: ObjectId(actor), position, rotation });
         Ok(())
     });
@@ -382,11 +440,26 @@ pub fn register<M: UserDataMethods<LuaDirector>>(methods: &mut M) {
             animation_state: p.get::<Option<u8>>("animation_state")?.unwrap_or(0),
             display_flags: p.get::<Option<u32>>("flags")?.unwrap_or(0),
             targetable: p.get::<Option<bool>>("targetable")?.unwrap_or(false),
+            show_in_enemy_list: p.get::<Option<bool>>("show_in_enemy_list")?.unwrap_or(true),
             visible: p.get::<Option<bool>>("visible")?.unwrap_or(true),
             boss: p.get::<Option<bool>>("boss")?.unwrap_or(false),
+            auto_attack_damage: p.get("auto_attack_damage")?,
+            auto_attack_range: p.get("auto_attack_range")?,
+            engage_range: p.get("engage_range")?,
             appearance_from: p.get::<Option<u32>>("appearance_from")?.map(ObjectId),
         };
+        if actor.auto_attack_range.is_some_and(|range| !range.is_finite() || range < 0.0) {
+            return Err(mlua::Error::runtime("普攻距离必须是有限的非负距离"));
+        }
+        if actor.engage_range.is_some_and(|range| !actor.boss || !range.is_finite() || range <= 0.0) {
+            return Err(mlua::Error::runtime("只有 Boss 可配置有限的正进战距离"));
+        }
         this.helpers.insert(key, id);
+        this.actors.push(ActorSnapshot {
+            id, position: actor.position, rotation: actor.rotation, hp: actor.hp, max_hp: actor.hp,
+            is_player: false, is_boss: actor.boss, targetable: actor.targetable, visible: actor.visible,
+            class_job: 0, target: ObjectId::default(), enmity: vec![],
+        });
         this.tasks.push(LuaDirectorTask::SpawnScriptActor(actor));
         Ok(id.0)
     });
@@ -446,7 +519,6 @@ pub fn spawn(
     instance: &mut Instance,
     data: &Arc<Mutex<GameData>>,
     actor: &ScriptActor,
-    bosses: &mut HashMap<u32, DirectorBoss>,
 ) {
     let mut data = data.lock();
     let Some((model_chara, battalion, customize, rank, equip)) = data.find_bnpc(actor.base) else {
@@ -505,18 +577,26 @@ pub fn spawn(
     if let Some(NetworkedActor::Npc {
         state,
         ai_paused,
+        auto_attack_damage,
+        auto_attack_range,
+        engage_range,
         targetable,
+        show_in_enemy_list,
         visible,
         ..
     }) = instance.find_actor_mut(actor.id)
     {
         *state = NpcState::Stay;
         *ai_paused = true;
+        *auto_attack_damage = actor.auto_attack_damage;
+        *auto_attack_range = actor.auto_attack_range;
+        *engage_range = actor.engage_range;
         *targetable = actor.targetable;
+        *show_in_enemy_list = actor.show_in_enemy_list;
         *visible = actor.visible;
     }
     if actor.boss {
-        bosses.insert(
+        instance.director.as_mut().unwrap().bosses.insert(
             actor.base,
             DirectorBoss {
                 state: DirectorBossState::Open,

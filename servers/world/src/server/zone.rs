@@ -1232,7 +1232,7 @@ pub fn restore_carried_combat_state(
 /// Picks a random position out of a pop range, so that everyone arriving at the same aetheryte
 /// doesn't pile up on one spot. Most pop ranges offer several positions; the object's own
 /// translation is the fallback when it offers none.
-fn pick_point_in_pop_range(object: &InstanceObject) -> Position {
+pub(super) fn pick_point_in_pop_range(object: &InstanceObject) -> Position {
     let base = Position(glam::Vec3::from_array(object.transform.translation));
 
     let LayerEntryData::PopRange(pop_range) = &object.data else {
@@ -1321,7 +1321,10 @@ pub fn change_zone_warp_to_entrance(
 
     let exit_position;
     let exit_rotation;
-    if let Some(destination_object) = target_instance.zone.find_entrance() {
+    if let Some((position, rotation)) = target_instance.duty_spawn_points.entry {
+        exit_position = Some(position);
+        exit_rotation = Some(rotation);
+    } else if let Some(destination_object) = target_instance.zone.find_entrance() {
         exit_position = Some(pick_point_in_pop_range(destination_object));
         exit_rotation = Some(entrance_rect.map_or(FRAC_PI_2, |(_, rot)| rot));
     } else if let Some((pos, rot)) = entrance_rect {
@@ -1768,6 +1771,7 @@ pub fn handle_zone_messages(
                 teleport_query,
                 distance_range,
                 conditions,
+                watching_cutscene: false,
                 executing_gimmick_jump,
                 inside_instance_exit,
                 parameters,
@@ -1779,8 +1783,10 @@ pub fn handle_zone_messages(
                 hated_by,
                 // Reset on zone change — no enmity carries into the new instance.
                 last_enmity_sent: Default::default(),
+                encounter_damage: Default::default(),
             };
 
+            instance.wake_encounter();
             // Now that the player actor exists at its new position, restore their pet beside them —
             // unless one is already present (a same-zone reload won't have despawned it). Prefer
             // re-instating the carried pet (same object id, fade-in, NO birth animation); only fall
@@ -2256,7 +2262,13 @@ mod tests {
                 timeline_position: 0,
                 hate_list: HashMap::new(),
                 currently_invulnerable: false,
+                show_in_enemy_list: true,
                 ai_paused: false,
+                auto_attack_enabled: true,
+                next_auto_attack_tick: None,
+                auto_attack_damage: None,
+                auto_attack_range: None,
+                engage_range: None,
                 targetable: true,
                 visible: true,
                 cast_locked: false,
@@ -2494,6 +2506,44 @@ mod tests {
     fn find_first_pc_pop_range_ignores_non_pc_ranges() {
         let zone = zone_with_objects(vec![make_pop_range(10, PopType::Npc, [1.0, 2.0, 3.0])]);
         assert!(zone.find_first_pc_pop_range().is_none());
+    }
+
+    #[test]
+    fn duty_entry_spawn_is_sent_in_zone_change() {
+        let client = ClientId::default();
+        let (channel, mut receiver) = tokio::sync::mpsc::channel(2);
+        let mut network = NetworkState::default();
+        network.clients.insert(client, (
+            crate::ClientHandle {
+                id: client,
+                channel,
+                actor_id: ObjectId(1),
+                content_id: 1,
+                account_id: 1,
+            },
+            Default::default(),
+        ));
+        let mut instance = Instance {
+            zone: zone_with_objects(vec![make_pop_range(10, PopType::PC, [4.0, 5.0, 6.0])]),
+            ..Default::default()
+        };
+        let entry = Position(Vec3::new(-10., 2., 13.));
+        instance.duty_spawn_points.entry = Some((entry, 1.5));
+        instance.duty_spawn_points.wipe = Some((Position(Vec3::new(6., 2., -5.)), -0.75));
+
+        change_zone_warp_to_entrance(&mut network, &mut instance, true, client);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(FromServer::ChangeZone(_, _, _, position, 1.5, _, false, _)) if position == entry
+        ));
+
+        instance.duty_spawn_points.entry = None;
+        change_zone_warp_to_entrance(&mut network, &mut instance, true, client);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(FromServer::ChangeZone(_, _, _, position, _, _, false, _))
+                if position == Position(Vec3::new(4., 5., 6.))
+        ));
     }
 
     #[test]

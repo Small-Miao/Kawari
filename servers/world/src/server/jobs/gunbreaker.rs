@@ -737,7 +737,7 @@ fn apply_area(n: &mut NetworkState, i: &mut Instance, c: JobAreaContext<'_>) -> 
                         Some(crate::TickDamageSnapshot {
                             base_amount: c
                                 .modifiers
-                                .apply_base_damage(parameters.calc_physical_damage(60)),
+                                .snapshot_base_damage(parameters.calc_physical_damage(60)),
                             roll_modifiers: target_roll,
                         }),
                         c.caster,

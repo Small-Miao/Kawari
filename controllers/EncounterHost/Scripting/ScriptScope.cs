@@ -38,6 +38,22 @@ internal sealed partial class ScriptScope : IEncounterScope, IEvents, IEntityFac
         return new ScriptScope(Runtime, this, name);
     }
     public void Complete() { EnsureActive(); Runtime.Context.Complete(); }
+
+    public void Debug(string message)
+    {
+        EnsureActive();
+        ArgumentNullException.ThrowIfNull(message);
+        // World 会按 UTF-8 字节截断。先限制长度，避免大段日志撑满宿主响应帧。
+        const int maxMessageLength = 774;
+        if (message.Length > maxMessageLength)
+        {
+            var length = char.IsHighSurrogate(message[maxMessageLength - 1])
+                ? maxMessageLength - 1 : maxMessageLength;
+            message = message[..length];
+        }
+        Runtime.Context.D.Emit("debug_message", message);
+    }
+
     internal void Invoke(string operation, Action callback)
     {
         try { callback(); }
@@ -72,6 +88,34 @@ internal sealed partial class ScriptScope : IEncounterScope, IEvents, IEntityFac
         return lease;
     }
 
+    public void TurnTo(IScriptActor actor, Position target, TimeSpan duration, Action? onFinish = null) =>
+        StartMotion(actor, target, duration, true, onFinish);
+
+    public void TurnTo(IScriptActor actor, double facing, TimeSpan duration, Action? onFinish = null)
+    {
+        if (!double.IsFinite(facing)) throw new ArgumentOutOfRangeException(nameof(facing));
+        StartMotion(actor, actor.Position, duration, true, onFinish, facing);
+    }
+
+    public void MoveTo(IScriptActor actor, Position destination, TimeSpan duration, Action? onFinish = null) =>
+        StartMotion(actor, destination, duration, false, onFinish);
+
+    private void StartMotion(IScriptActor actor, Position target, TimeSpan duration, bool turnOnly, Action? onFinish,
+        double? targetFacing = null)
+    {
+        EnsureActive();
+        Checks.Validate(new Circle(target, 0));
+        if (duration <= TimeSpan.Zero || duration.TotalDays > 7) throw new ArgumentOutOfRangeException(nameof(duration));
+        var entity = Runtime.RequireLocal(actor);
+        Runtime.Context.Motion.Interpolate(entity.Require(), target, turnOnly, duration.TotalSeconds,
+            () => Active && entity.Exists, () =>
+            {
+                if (onFinish == null) return;
+                Invoke("运动完成", onFinish);
+                Runtime.Dispatch();
+            }, targetFacing);
+    }
+
     public IDisposable On<T>(Func<T,bool> filter, Action<T> handler) where T : IEncounterEvent =>
         Runtime.Subscribe(this, false, filter, handler);
     public IDisposable Once<T>(Func<T,bool> filter, Action<T> handler) where T : IEncounterEvent =>
@@ -79,6 +123,7 @@ internal sealed partial class ScriptScope : IEncounterScope, IEvents, IEntityFac
     public void Publish<T>(T value) where T : IScriptEvent { EnsureActive(); Runtime.Enqueue(value); }
 
     public IEvents Events => this;
+    public Random Random => Runtime.Context.Random;
     public IEntityFactory Entities => this;
     public IScene Scene => this;
     public IParty Party { get { EnsureActive(); return Runtime; } }

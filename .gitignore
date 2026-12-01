@@ -41,3 +41,8 @@ __pycache__/
 .env.*
 !.env.example
 !.env.sample
+
+# 本地副本编辑器设置和手工备份
+/controllers/EncounterHost.zip
+/resources/encounters/.vscode/
+/resources/encounters/Definitions/Definitions.zip

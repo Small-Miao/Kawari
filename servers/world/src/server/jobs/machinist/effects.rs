@@ -251,7 +251,7 @@ pub(super) fn apply(
                         Some(TickDamageSnapshot {
                             base_amount: c
                                 .modifiers
-                                .apply_base_damage(parameters.calc_physical_damage(50)),
+                                .snapshot_base_damage(parameters.calc_physical_damage(50)),
                             roll_modifiers: roll,
                         }),
                         c.caster,

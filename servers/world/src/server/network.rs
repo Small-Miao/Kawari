@@ -88,6 +88,7 @@ impl NetworkState {
 
     /// Inform clients that have spawned this actor, that it should be deleted.
     pub fn remove_actor(&mut self, instance: &mut Instance, actor_id: ObjectId) {
+        instance.wake_encounter();
         let is_player = matches!(instance.find_actor(actor_id), Some(NetworkedActor::Player { .. }));
         if is_player {
             if let Some(director) = &mut instance.director {

@@ -52,7 +52,8 @@ public sealed record ActorSnapshot(uint id, bool player, uint hp, uint maxHp, by
 }
 public sealed record StatusSnapshot(uint actor, ushort id, ushort param, double duration, uint source);
 public sealed record InputFrame(int version, ulong seq, double time, bool battle,
-    ActorSnapshot[] actors, Dictionary<string, uint> bindings, StatusSnapshot[] statuses, JsonElement[] events);
+    ActorSnapshot[] actors, Dictionary<string, uint> bindings, StatusSnapshot[] statuses, JsonElement[] events,
+    bool partyReady = false, bool eventOnly = false, double? prepullDuration = null);
 public sealed record OutputFrame(int version, ulong seq, IReadOnlyList<Operation> commands, object state);
 
 public sealed class ActorCatalog

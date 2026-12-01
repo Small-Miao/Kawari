@@ -26,6 +26,10 @@ internal sealed partial class ScriptScope
             ["targetable"] = at.Targetable ?? template.Targetable, ["boss"] = boss
         };
         if (template.Model is {} model) spec["model"] = model;
+        if (!template.ShowInEnemyList) spec["show_in_enemy_list"] = false;
+        if (template.AutoAttackDamage is {} autoAttackDamage) spec["auto_attack_damage"] = autoAttackDamage;
+        if (template.AutoAttackRange is double autoAttackRange) spec["auto_attack_range"] = autoAttackRange;
+        if (template.EngageRange is double engageRange) spec["engage_range"] = engageRange;
         Runtime.Context.D.Spawn(actor.Wire.Key!, spec);
         actor.Bind();
         Runtime.Context.D.Ai(actor.Wire, template.Ai);
@@ -76,6 +80,14 @@ internal sealed partial class ScriptScope
         var cue = Runtime.Resources.MapEffects[effect];
         MapEffect(cue.Index, cue.State, cue.Timeline, cue.Mode);
     }
+
+    public void SetEventObjectState(uint layoutId, byte state)
+    {
+        EnsureActive();
+        ArgumentOutOfRangeException.ThrowIfZero(layoutId);
+        Runtime.Context.D.Emit("set_event_object_state_by_layout", layoutId, state);
+    }
+
     public void InitializeMap(IReadOnlyList<ushort> states, ushort flags)
     {
         EnsureActive();
@@ -140,6 +152,10 @@ internal sealed partial class ScriptScope
             (Donut a, Donut b) => (a.InnerRadius == b.InnerRadius && a.OuterRadius == b.OuterRadius, 0d),
             (Cone a, Cone b) => (a.Radius == b.Radius && a.HalfAngle == b.HalfAngle, a.Facing),
             (Rectangle a, Rectangle b) => (a.Width == b.Width && a.Length == b.Length, a.Facing),
+            (CenteredRectangle a, CenteredRectangle b) => (a.Width == b.Width && a.Length == b.Length, a.Facing),
+            (Cross a, Cross b) => (a.Width == b.Width && a.ArmLength == b.ArmLength, a.Facing),
+            (DonutSector a, DonutSector b) => (a.InnerRadius == b.InnerRadius && a.OuterRadius == b.OuterRadius
+                && a.HalfAngle == b.HalfAngle, a.Facing),
             _ => (false, 0d)
         };
         if (!compatible) throw new InvalidOperationException($"预兆 {style.Key} 的资源范围与判定不符");
@@ -159,24 +175,117 @@ internal sealed partial class ScriptScope
     }
     private sealed class Omen(ScriptScope scope) : IOmen { public void Hide() => scope.Dispose(); }
 
-    public ICast Cast(IScriptActor caster, ActionKey action, TimeSpan duration, Action onFinish, IActor? target = null)
+    public ICast Cast(IScriptActor caster, ActionKey action, TimeSpan duration, Action onFinish,
+        IActor? target = null, Position? castPosition = null, byte omenDelay = 0)
     {
         EnsureActive();
         ArgumentNullException.ThrowIfNull(onFinish);
         var actor = (ScriptActor)Runtime.RequireLocal(caster);
+        if (castPosition != null) Checks.Validate(new Circle(castPosition, 0));
+        return OwnCast(actor, result => actor.Cast(action, target, duration, result,
+            castPosition: castPosition, omenDelay: omenDelay), onFinish);
+    }
+
+    private ICast OwnCast(ScriptActor actor, Func<Action<bool>, ICast> start, Action? onFinish = null)
+    {
         ResourceLease? lease = null;
-        var cast = actor.Cast(action, target ?? caster, duration, completed =>
+        var cast = start(completed =>
         {
             if (lease is not { Active: true }) return;
             lease.Dispose();
-            if (completed && actor.IsAlive) Invoke("读条完成", onFinish);
+            if (completed && onFinish is not null && actor.IsAlive) Invoke("读条完成", onFinish);
         });
         lease = Own(() => cast.Cancel());
         return cast;
     }
 
+    public ICast CastCircle(IScriptActor caster, ActionKey action, Circle area, TimeSpan duration, uint amount,
+        byte omenDelay = 0, bool physical = false, CastResultOptions? result = null) =>
+        StartCircleCast(caster, action, area, duration, amount, omenDelay, physical, result);
+
+    public ICast CastAnimation(IScriptActor caster, ActionKey action, TimeSpan duration,
+        TimeSpan resultDelay, float animationLock) =>
+        StartCircleCast(caster, action, new Circle(caster.Position, 0), duration, 0, 0, false,
+            new CastResultOptions(resultDelay, animationLock, ContinueAction: true), animationOnly: true);
+
+    private ICast StartCircleCast(IScriptActor caster, ActionKey action, Circle area, TimeSpan duration, uint amount,
+        byte omenDelay, bool physical, CastResultOptions? result, bool animationOnly = false)
+    {
+        EnsureActive();
+        Checks.Validate(area);
+        ScriptRuntime.ValidateDuration(duration);
+        Params? presentation = null;
+        if (result is not null)
+        {
+            if (result.Delay < TimeSpan.Zero || duration.TotalSeconds + result.Delay.TotalSeconds > 604800 ||
+                !float.IsFinite(result.AnimationLock) || result.AnimationLock < 0)
+                throw new ArgumentOutOfRangeException(nameof(result));
+            if (result.HpConfirmationDelays is { } confirmationDelays &&
+                (confirmationDelays.Count is < 1 or > 8 ||
+                    confirmationDelays.Any(delay => delay < TimeSpan.Zero || delay.TotalDays > 7)))
+                throw new ArgumentOutOfRangeException(nameof(result));
+            presentation = new Params
+            {
+                ["delay"] = result.Delay.TotalSeconds,
+                ["animation_lock"] = result.AnimationLock,
+                ["continue_action"] = result.ContinueAction,
+                ["animation_only"] = animationOnly,
+                ["hp_confirmation_delays"] = result.HpConfirmationDelays?.Select(delay => delay.TotalSeconds).ToArray()
+            };
+        }
+        var actor = (ScriptActor)Runtime.RequireLocal(caster);
+        return OwnCast(actor, completed => actor.Cast(action, caster, duration, completed, area, amount,
+            omenDelay: omenDelay, physical: physical, presentation: presentation));
+    }
+
     public void DamageInside(IActor source, Area area, uint amount) =>
         Damage(source, Check.Inside(area, Party.Living()), amount);
+
+    // 使用 World 的即时范围伤害规则，在同一批命中内处理减伤、分摊与重复易伤。
+    public void Hit(IActor source, ActionKey action, IReadOnlyList<IPlayer> targets, uint amount,
+        bool physical = false, bool split = false, StatusKey? status = null, double duration = 0,
+        bool punishRepeat = false, ushort statusParam = 0, IActor? animationTarget = null)
+    {
+        EnsureActive();
+        if (!double.IsFinite(duration) || duration < 0 || duration > 604800)
+            throw new ArgumentOutOfRangeException(nameof(duration));
+        var actor = Runtime.RequireLocal(source);
+        var victims = targets.Select(target => (PlayerHandle)Runtime.RequireLocal(target))
+            .Where(target => target.IsAlive).Distinct().ToArray();
+        var effect = status is {} key ? Runtime.Resources.Statuses[key] : (ushort)0;
+        var hit = new Params
+        {
+            ["source"] = actor.Require(), ["pos"] = actor.Position,
+            ["targets"] = victims.Select(target => target.Wire).ToArray(),
+            ["rotation"] = Runtime.Context.D.Rotation(actor.Wire),
+            ["action"] = Runtime.Resources.Actions[action], ["damage"] = amount,
+            ["physical"] = physical, ["split"] = split, ["status"] = effect, ["status_duration"] = duration,
+            ["punish_status"] = punishRepeat ? effect : 0, ["status_param"] = statusParam,
+            ["target"] = animationTarget == null ? (ActorRef?)null : Runtime.RequireLocal(animationTarget).Require()
+        };
+        if (status is {} tracked && Runtime.Resources.StatusBehaviors.ContainsKey(tracked) && victims.Length != 0)
+        {
+            hit["status_applications"] = victims.Select(target => new object[]
+            {
+                target.Wire, TrackStatusApplication(target, tracked, source).Serial
+            }).ToArray();
+        }
+        Runtime.Context.D.Raid(hit);
+    }
+
+    public void Knockback(IActor source, ActionKey action, IReadOnlyList<IPlayer> targets, ushort row, bool resistible = true)
+    {
+        EnsureActive();
+        var director = Runtime.Context.D;
+        var origin = Runtime.RequireLocal(source).Require();
+        foreach (var victim in targets.Select(Runtime.RequireLocal).Distinct())
+        {
+            if (!victim.Exists || !director.Alive(victim.Wire)) continue;
+            if (resistible && (director.Status(victim.Wire, 160) != null || director.Status(victim.Wire, 1209) != null)) continue;
+            director.Emit("knockback", new Params { ["source"] = origin, ["target"] = victim.Wire,
+                ["action"] = Runtime.Resources.Actions[action], ["knockback_id"] = row });
+        }
+    }
 
     public void Damage(IActor source, IReadOnlyList<IPlayer> targets, uint amount) =>
         DamageTargets(source, null, targets, amount);

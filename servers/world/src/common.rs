@@ -405,6 +405,8 @@ impl ClientHandle {
 
 #[derive(Debug)]
 pub enum ToServer {
+    /// 确认世界主循环能够处理消息。
+    HealthCheck(tokio::sync::oneshot::Sender<()>),
     /// A new zone connection has started.
     NewClient(ClientHandle),
     /// A new chat connection has started.
@@ -686,6 +688,7 @@ pub enum ToServer {
 impl ToServer {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::HealthCheck(_) => "HealthCheck",
             Self::NewClient(..) => "NewClient",
             Self::NewChatClient(..) => "NewChatClient",
             Self::Message(..) => "Message",

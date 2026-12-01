@@ -352,7 +352,7 @@ pub(super) fn apply(
                     Some(TickDamageSnapshot {
                         base_amount: c
                             .modifiers
-                            .apply_base_damage(parameters.calc_magical_damage(140)),
+                            .snapshot_base_damage(parameters.calc_magical_damage(140)),
                         roll_modifiers: roll,
                     }),
                     c.caster,

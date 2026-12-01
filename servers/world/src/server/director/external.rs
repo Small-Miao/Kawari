@@ -1,5 +1,6 @@
 //! 独立 C# 副本控制器：有界 JSON 通道、非阻塞轮询和按实例取消。
 use super::*;
+use crate::server::instance::DutySpawnPoints;
 use mlua::{MultiValue, ObjectLike};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -10,13 +11,20 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
 };
 
+// 每个进程只有一个副本循环。多个回包可共用一次唤醒，循环会检查所有实例。
+pub(in crate::server) static ENCOUNTER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 const MAX_FRAME: usize = 1024 * 1024;
 const METHODS: &[&str] = &[
+    "set_player_damage_modifier",
+    "remove_player_damage_modifier",
+    "debug_message",
     "arm_damage_trigger",
     "apply_script_status",
     "refresh_script_status",
     "remove_script_status",
     "damage_targets",
+    "cast_circle",
     "map_effect_once",
     "despawn_registered",
     "hide_actor",
@@ -41,6 +49,8 @@ const METHODS: &[&str] = &[
     "variant_vote_route",
     "spawn_actor",
     "spawn_event_object",
+    "set_event_object_state",
+    "set_event_object_state_by_layout",
     "despawn",
     "set_targetable",
     "set_visible",
@@ -50,6 +60,7 @@ const METHODS: &[&str] = &[
     "set_model_state",
     "set_actor_owner",
     "set_ai_enabled",
+    "set_auto_attack_enabled",
     "cast",
     "begin_cast",
     "end_cast",
@@ -157,6 +168,7 @@ impl Worker {
         let cleanup = child.clone();
         let (send, requests) = mpsc::sync_channel::<Vec<u8>>(1);
         let (responses, receive) = mpsc::sync_channel(1);
+        tracing::info!("独立 C# 副本控制器已启动，日志 {log}");
         std::thread::spawn(move || {
             for request in requests {
                 let result = (|| -> Result<Reply, String> {
@@ -169,13 +181,20 @@ impl Worker {
                         .take((MAX_FRAME + 1) as u64)
                         .read_until(b'\n', &mut bytes)
                         .map_err(|e| e.to_string())?;
-                    if bytes.is_empty() || bytes.len() > MAX_FRAME || bytes.last() != Some(&b'\n') {
-                        return Err("控制器退出或响应超出长度上限".into());
+                    if bytes.is_empty() {
+                        return Err(format!("C# 宿主提前退出，日志 {log}"));
+                    }
+                    if bytes.len() > MAX_FRAME || bytes.last() != Some(&b'\n') {
+                        return Err("C# 宿主响应不完整或超出长度上限".into());
                     }
                     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
                 })();
                 let failed = result.is_err();
-                if responses.send(result).is_err() || failed {
+                if responses.send(result).is_err() {
+                    break;
+                }
+                ENCOUNTER_WAKE.notify_one();
+                if failed {
                     break;
                 }
             }
@@ -184,7 +203,6 @@ impl Worker {
             let _ = child.kill();
             let _ = child.wait();
         });
-        tracing::info!("独立 C# 副本控制器已启动，日志 {log}");
         Ok(Self {
             child,
             send,
@@ -196,6 +214,9 @@ impl Worker {
 fn validate_reply(reply: &Reply, expected: u64) -> Result<(), String> {
     if reply.version != 1 || reply.seq != expected || reply.commands.len() > 4096 {
         return Err("控制器协议版本、序号或指令数量不正确".into());
+    }
+    if let Some(reason) = reply.state["fatalError"].as_str() {
+        return Err(reason.to_owned());
     }
     for operation in &reply.commands {
         if !METHODS.contains(&operation.method.as_str()) || operation.args.len() > 16 {
@@ -308,12 +329,54 @@ struct Manifest {
 struct Entry {
     definition: String,
     flag: u8,
+    #[serde(rename = "EntrySpawn")]
+    entry_spawn: Option<SpawnPoint>,
+    #[serde(rename = "WipeRespawn")]
+    wipe_respawn: Option<SpawnPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnPoint {
+    x: f32,
+    y: f32,
+    z: f32,
+    #[serde(default)]
+    facing: f32,
+}
+
+impl SpawnPoint {
+    fn pose(&self, content: &str, key: &str) -> Result<(Position, f32), String> {
+        let coords = Vec3::new(self.x, self.y, self.z);
+        if !coords.is_finite() || !self.facing.is_finite() {
+            return Err(format!("副本 {content} 的 {key} 坐标和朝向必须为有限数值"));
+        }
+        Ok((Position(coords), self.facing))
+    }
+}
+
+impl Entry {
+    fn spawn_points(&self, content: &str) -> Result<DutySpawnPoints, String> {
+        Ok(DutySpawnPoints {
+            entry: self
+                .entry_spawn
+                .as_ref()
+                .map(|point| point.pose(content, "EntrySpawn"))
+                .transpose()?,
+            wipe: self
+                .wipe_respawn
+                .as_ref()
+                .map(|point| point.pose(content, "WipeRespawn"))
+                .transpose()?,
+        })
+    }
 }
 
 #[derive(Debug)]
 pub struct Controller {
     config: Config,
     worker: Option<Worker>,
+    round_origin: Option<Instant>,
     sequence: u64,
     event_sequence: u64,
     pending: Option<(u64, Instant)>,
@@ -325,6 +388,7 @@ pub struct Controller {
     initial_scene: Vec<Operation>,
     state: Json,
     candidate: Option<Box<Controller>>,
+    reload_requester: Option<ObjectId>,
 }
 
 impl Controller {
@@ -332,6 +396,7 @@ impl Controller {
         Self {
             config,
             worker: None,
+            round_origin: None,
             sequence: 0,
             event_sequence: 0,
             pending: None,
@@ -343,6 +408,7 @@ impl Controller {
             initial_scene: vec![],
             state: Json::Null,
             candidate: None,
+            reload_requester: None,
         }
     }
     pub fn disabled(error: String) -> Self {
@@ -354,7 +420,9 @@ impl Controller {
         result.error = Some(error);
         result
     }
-    pub fn for_content(content: &str) -> Result<Option<Self>, String> {
+    pub(in crate::server) fn for_content(
+        content: &str,
+    ) -> Result<Option<(Self, DutySpawnPoints)>, String> {
         let path = Path::new("resources/encounters/manifest.json");
         let manifest: Manifest = serde_json::from_slice(
             &std::fs::read(path).map_err(|e| format!("副本清单读取失败: {e}"))?,
@@ -363,11 +431,12 @@ impl Controller {
         let Some(entry) = manifest.contents.get(content) else {
             return Ok(None);
         };
+        let spawn_points = entry.spawn_points(content)?;
         let executable = std::fs::canonicalize(&manifest.host)
             .map_err(|e| format!("C# 宿主未构建 {}: {e}", manifest.host))?;
         let definitions =
             std::fs::canonicalize(&manifest.definitions).map_err(|e| e.to_string())?;
-        Ok(Some(Self::new(Config {
+        let controller = Self::new(Config {
             executable: executable.to_string_lossy().into(),
             args: vec![
                 "--definitions".into(),
@@ -376,7 +445,8 @@ impl Controller {
                 entry.definition.clone(),
             ],
             flag: entry.flag,
-        })))
+        });
+        Ok(Some((controller, spawn_points)))
     }
     pub fn flag(&self) -> u8 {
         self.config.flag
@@ -390,10 +460,13 @@ impl Controller {
         } else {
             self.event_sequence += 1;
             value["eventSeq"] = self.event_sequence.into();
-            self.events.push(value)
+            self.events.push(value);
         }
+        ENCOUNTER_WAKE.notify_one();
     }
     pub fn reset(&mut self) {
+        self.round_origin = None;
+        ENCOUNTER_WAKE.notify_one();
         self.candidate = None;
         self.events.clear();
         self.error = None;
@@ -409,9 +482,22 @@ impl Controller {
     }
     pub(super) fn reset_round(&mut self) {
         // 团灭或脱战只重开当前轮次。尚在编译的切换请求用新快照重新验证。
-        let requested = self.candidate.take().map(|candidate| candidate.config.clone());
+        let requested = self.candidate.take();
         self.reset();
-        self.candidate = requested.map(|config| Box::new(Self::new(config)));
+        if let Some(candidate) = requested {
+            self.start_candidate(candidate.config, candidate.reload_requester);
+        }
+    }
+    fn start_candidate(&mut self, config: Config, requester: Option<ObjectId>) {
+        ENCOUNTER_WAKE.notify_one();
+        let mut candidate = Self::new(config);
+        candidate.reload_requester = requester;
+        self.candidate = Some(Box::new(candidate));
+    }
+    pub(super) fn mark_duty_reset(&mut self) {
+        if let Some(event) = self.events.iter_mut().find(|event| event["kind"] == "reset") {
+            event["dutyWipe"] = true.into();
+        }
     }
     pub fn stop(&mut self) {
         self.worker = None;
@@ -434,7 +520,7 @@ impl Controller {
             }
             Err(mpsc::TryRecvError::Empty) => {
                 let timeout = if self.ready { 2.0 } else { 30.0 };
-                if now.saturating_duration_since(sent).as_secs_f64() > timeout {
+                if now.saturating_duration_since(sent).as_secs_f64() >= timeout {
                     Err(format!("C# 响应超过 {timeout} 秒"))
                 } else {
                     Ok(None)
@@ -467,8 +553,12 @@ impl Controller {
                 .map(|(key, id)| (key, id.0))
                 .collect()
         };
-        let frame = json!({"version":1,"seq":self.sequence,"time":if fresh{0.0}else{director.elapsed_secs},
-            "battle":!fresh&&director.battle_started_at.is_some(),"actors":actors,"bindings":bindings,"statuses":statuses,"events":self.events});
+        let origin = *self.round_origin.get_or_insert(now);
+        let battle_start = director.battle_started_at.filter(|_| !fresh);
+        let frame = json!({"version":1,"seq":self.sequence,"time":now.saturating_duration_since(battle_start.unwrap_or(origin)).as_secs_f64(),
+            "prepullDuration":battle_start.map(|start| start.saturating_duration_since(origin).as_secs_f64()),
+            "battle":battle_start.is_some(),"partyReady":director.runtime.party_ready,
+            "actors":actors,"bindings":bindings,"statuses":statuses,"events":self.events});
         let bytes = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_FRAME {
             return Err("C# 快照超出长度上限".into());
@@ -511,7 +601,7 @@ impl Controller {
             Err(error) => tracing::warn!("C# 初始场景恢复失败: {error}"),
         }
     }
-    fn poll(&mut self, director: &mut DirectorData, now: Instant) -> Result<(), String> {
+    fn poll(&mut self, director: &mut DirectorData, now: Instant, replies_only: bool) -> Result<(), String> {
         if self.stopped {
             return Ok(());
         }
@@ -524,25 +614,42 @@ impl Controller {
             } else {
                 let draft = prepare(director, &reply.commands, false).map_err(|e| e.to_string())?;
                 director.apply_lua_director(draft);
+                if !self.ready { director.world_changed(); }
                 self.remember(&reply);
             }
         }
-        if self.pending.is_some() {
+        if replies_only || self.pending.is_some() {
             return Ok(());
         }
-        // 作者脚本下一帧读回的显隐、位置和生命值须来自已完成的世界服批次。
-        if self.state["nativeScript"] == true && !director.tasks.is_empty() { return Ok(()); }
-        if director.tasks.iter().any(|t| {
-            matches!(
-                t,
-                LuaDirectorTask::ResetEncounter
-                    | LuaDirectorTask::StopEncounter { .. }
-                    | LuaDirectorTask::CompleteDuty { .. }
-            )
-        }) {
+        if !director.tasks.is_empty() && (self.state["nativeScript"] == true || director.tasks.iter().any(|task|
+            matches!(task, LuaDirectorTask::ResetEncounter | LuaDirectorTask::StopEncounter { .. } | LuaDirectorTask::CompleteDuty { .. }))) {
+            director.world_changed();
             return Ok(());
         }
         self.send(director, now, false)
+    }
+
+    pub(super) fn can_send(&self) -> bool {
+        !self.stopped && self.pending.is_none()
+    }
+
+    pub(super) fn has_input(&self) -> bool {
+        !self.events.is_empty() || !self.ready
+    }
+
+    pub(super) fn event_time(&self, start: Option<Instant>) -> f64 {
+        start.or(self.round_origin).map_or(0.0, |at| at.elapsed().as_secs_f64())
+    }
+
+    pub(super) fn reply_deadline(&self) -> Option<Instant> {
+        let own = self.pending.map(|(_, sent)| sent + Duration::from_secs(if self.ready { 2 } else { 30 }));
+        own.into_iter().chain(self.candidate.as_ref().and_then(|c| c.reply_deadline())).min()
+    }
+
+    pub(super) fn script_deadline(&self, start: Option<Instant>) -> Option<Instant> {
+        if !self.can_send() || !self.events.is_empty() { return None; }
+        let seconds = self.state["nextAt"].as_f64()?;
+        start.or(self.round_origin)?.checked_add(Duration::try_from_secs_f64(seconds).ok()?)
     }
     fn poll_candidate(
         &mut self,
@@ -567,8 +674,20 @@ impl Controller {
     }
 }
 
+const RELOAD_FAILURE_PREFIX: &str = "C# 重载失败，继续使用原定义：";
+
+fn controller_error_notice(prefix: &str, error: &str) -> String {
+    let reason = error.replace(['\0', '\x02', '\x03', '\r', '\n', '\t'], " ");
+    let mut text = format!("{prefix}{reason}");
+    if text.len() > 774 {
+        text.truncate(text.floor_char_boundary(771));
+        text.push('…');
+    }
+    text
+}
+
 impl DirectorData {
-    pub fn controller_command(&mut self, action: &str) -> String {
+    pub fn controller_command(&mut self, action: &str, requester: Option<ObjectId>) -> String {
         let Some(mut controller) = self.external.take() else {
             return "当前副本没有 C# 控制器".into();
         };
@@ -579,7 +698,7 @@ impl DirectorData {
                     Some(i) if matches!(config.args[i + 1].as_str(), "z3oy" | "training.marked-tower") => {
                         config.args[i + 1] = if action == "tower" { "training.marked-tower" } else { "z3oy" }.into();
                         self.vars.remove("controller.reload_error");
-                        controller.candidate = Some(Box::new(Controller::new(config)));
+                        controller.start_candidate(config, requester);
                         "正在验证候选脚本，通过后切换本实例并重置本轮。".into()
                     }
                     _ => "点名落塔练习使用妖星乱舞场地。".into(),
@@ -587,7 +706,7 @@ impl DirectorData {
             }
             "reload" => {
                 self.vars.remove("controller.reload_error");
-                controller.candidate = Some(Box::new(Controller::new(controller.config.clone())));
+                controller.start_candidate(controller.config.clone(), requester);
                 "正在编译并验证候选 C# 定义；成功后重建实例，失败保留当前战斗。".into()
             }
             "reset" => {
@@ -602,12 +721,10 @@ impl DirectorData {
                 "C# 时间轴已停止，本轮实体、读条、状态和任务已清理。".into()
             }
             _ => {
-                if let Some(EncounterVar::Str(error)) = self.vars.get("controller.error") {
-                    format!("C# 控制器错误：{error}")
-                } else if let Some(EncounterVar::Str(error)) =
-                    self.vars.get("controller.reload_error")
-                {
-                    format!("C# 重载失败，继续使用原定义：{error}")
+                if let Some(EncounterVar::Str(error)) = self.vars.get("controller.reload_error") {
+                    controller_error_notice(RELOAD_FAILURE_PREFIX, error)
+                } else if let Some(EncounterVar::Str(error)) = self.vars.get("controller.error") {
+                    controller_error_notice("C# 控制器错误：", error)
                 } else if controller.stopped {
                     "C# 控制器已停止。".into()
                 } else if !controller.ready {
@@ -627,33 +744,49 @@ impl DirectorData {
         result
     }
     pub fn advance_external(&mut self, now: Instant) {
+        self.advance_external_frame(now, false);
+    }
+
+    pub(super) fn advance_external_frame(&mut self, now: Instant, replies_only: bool) {
         let Some(mut controller) = self.external.take() else {
             return;
         };
+        let mut failure_notice = None;
         if let Some(mut candidate) = controller.candidate.take() {
             match candidate.poll_candidate(self, now) {
                 Ok(Some(draft)) => {
                     controller.stop();
                     self.reset_encounter_mode(false);
                     self.apply_lua_director(draft);
+                    candidate.reload_requester = None;
                     controller = *candidate;
+                    self.world_changed();
                     tracing::info!("C# 候选定义验证成功，已替换并重置实例");
                 }
                 Ok(None) => controller.candidate = Some(candidate),
                 Err(error) => {
                     tracing::warn!("C# 重载失败，当前实例保持原定义: {error}");
+                    if let Some(player) = candidate.reload_requester {
+                        failure_notice = Some(authoring::ScriptTask::Notice {
+                            player: Some(player),
+                            text: controller_error_notice(RELOAD_FAILURE_PREFIX, &error),
+                        });
+                    }
                     self.vars
                         .insert("controller.reload_error".into(), EncounterVar::Str(error));
                 }
             }
         }
-        if let Err(error) = controller.poll(self, now) {
+        if let Err(error) = controller.poll(self, now, replies_only) {
             tracing::error!("C# 副本控制器停止: {error}");
             controller.stop();
             self.reset_encounter_mode(false);
             controller.restore_scene(self);
             self.vars
                 .insert("controller.error".into(), EncounterVar::Str(error));
+        }
+        if let Some(notice) = failure_notice {
+            self.tasks.push(LuaDirectorTask::Authored(notice));
         }
         self.external = Some(controller);
     }

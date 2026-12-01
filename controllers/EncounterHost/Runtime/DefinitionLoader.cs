@@ -25,7 +25,22 @@ public sealed class DefinitionLoader : IDisposable
         using var stream=new MemoryStream();
         var result=compilation.Emit(stream);
         foreach(var diagnostic in result.Diagnostics.Where(d=>d.Severity>=DiagnosticSeverity.Warning))Console.Error.WriteLine(diagnostic);
-        if(!result.Success)throw new InvalidDataException("C# 定义编译失败，见上方文件及行号");
+        if (!result.Success)
+        {
+            var errors = result.Diagnostics
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Take(3)
+                .Select(d =>
+                {
+                    var span = d.Location.GetLineSpan();
+                    var detail = $"{d.Id} {d.GetMessage()}";
+                    if (!span.IsValid || string.IsNullOrEmpty(span.Path)) return detail;
+                    var source = Path.GetRelativePath(Path.GetFullPath(root), span.Path);
+                    var start = span.StartLinePosition;
+                    return $"{source}({start.Line + 1},{start.Character + 1}) {detail}";
+                });
+            throw new InvalidDataException($"C# 定义编译失败：{string.Join(" | ", errors)}");
+        }
         stream.Position=0;var assembly=loadContext.LoadFromStream(stream);
         var types=assembly.GetTypes().Where(t=>!t.IsAbstract).ToArray();
         var definitions=types.Where(t=>typeof(ITimeLineDefinition).IsAssignableFrom(t))

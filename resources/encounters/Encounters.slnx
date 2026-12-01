@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="../../controllers/EncounterHost/EncounterHost.csproj" />
+  <Project Path="Script.csproj" />
+</Solution>

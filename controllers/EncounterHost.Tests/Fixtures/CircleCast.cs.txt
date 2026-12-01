@@ -1,0 +1,26 @@
+using System;
+using Kawari.Encounters;
+using Kawari.Encounters.Scripting;
+
+public sealed class CircleCastFixture : IEncounterScript
+{
+    private static readonly BossTemplate Boss = new("boss");
+    private static readonly ActionKey Circle = new("circle");
+
+    public string DefinitionId => "circle-cast-fixture";
+
+    public void Configure(ScriptResources resources)
+    {
+        resources.Bosses[Boss] = new(19506, 7131, 10_000, 100, 4967, Targetable: true);
+        resources.Actions[Circle] = 29452;
+    }
+
+    public void OnSetup(IEncounterScope round) =>
+        round.Entities.SpawnBoss("boss", Boss, new(Position.Center)).StartBattleOnHit();
+
+    public void OnBattleStart(IEncounterScope battle)
+    {
+        var boss = battle.Entities.RequireBoss("boss");
+        battle.Combat.CastCircle(boss, Circle, new(boss.Position, 4), TimeSpan.FromSeconds(3), 1_000);
+    }
+}

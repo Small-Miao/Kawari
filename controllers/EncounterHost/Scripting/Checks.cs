@@ -2,9 +2,17 @@ namespace Kawari.Encounters.Scripting;
 
 internal sealed class Checks(ScriptRuntime runtime) : IChecks
 {
+    public bool HasStatus(IActor actor, StatusKey status)
+    {
+        var target = runtime.RequireLocal(actor);
+        var id = runtime.Resources.Statuses[status];
+        return target.Exists && runtime.Context.D.Status(target.Wire, id) is not null;
+    }
+
     internal static Position Origin(Area area) => area switch
     {
         Circle c => c.Center, Donut d => d.Center, Cone c => c.Origin, Rectangle r => r.Origin,
+        Cross c => c.Center, DonutSector s => s.Center, CenteredRectangle r => r.Center,
         _ => throw new ArgumentException("未知判定形状", nameof(area))
     };
 
@@ -15,16 +23,30 @@ internal sealed class Checks(ScriptRuntime runtime) : IChecks
         var valid = area switch
         {
             Circle c => Length(c.Radius),
-            Donut d => Length(d.InnerRadius) && Length(d.OuterRadius) && d.InnerRadius <= d.OuterRadius,
+            Donut d => Radii(d.InnerRadius, d.OuterRadius),
             Rectangle r => double.IsFinite(r.Facing) && Length(r.Width) && Length(r.Length),
-            Cone c => double.IsFinite(c.Facing) && Length(c.Radius) && c.HalfAngle is >= 0 and <= Math.PI,
+            Cone c => Sector(c.Facing, c.HalfAngle) && Length(c.Radius),
+            Cross c => double.IsFinite(c.Facing) && Length(c.ArmLength) && Length(c.Width),
+            CenteredRectangle r => double.IsFinite(r.Facing) && Length(r.Width) && Length(r.Length),
+            DonutSector s => Sector(s.Facing, s.HalfAngle) && Radii(s.InnerRadius, s.OuterRadius),
             _ => false
         };
         if (!valid || !double.IsFinite(origin.x) || !double.IsFinite(origin.y) || !double.IsFinite(origin.z))
             throw new ArgumentOutOfRangeException(nameof(area), "判定范围或坐标无效");
+
+        static bool Radii(double inner, double outer) => Length(inner) && Length(outer) && inner <= outer;
+        static bool Sector(double facing, double halfAngle) => double.IsFinite(facing) && halfAngle is >= 0 and <= Math.PI;
     }
 
-    private static bool Contains(Area area, Position p)
+    public bool Contains(Area area, Position point)
+    {
+        Validate(area);
+        if (!double.IsFinite(point.x) || !double.IsFinite(point.y) || !double.IsFinite(point.z))
+            throw new ArgumentOutOfRangeException(nameof(point), "坐标无效");
+        return ContainsPoint(area, point);
+    }
+
+    private static bool ContainsPoint(Area area, Position p)
     {
         var origin = Origin(area);
         var distance = origin.DistanceSquared(p);
@@ -35,14 +57,33 @@ internal sealed class Checks(ScriptRuntime runtime) : IChecks
             case Circle c: return distance <= c.Radius * c.Radius;
             case Donut d: return distance >= d.InnerRadius * d.InnerRadius && distance <= d.OuterRadius * d.OuterRadius;
             case Cone c:
-                var angle = origin.AngleTo(p) - c.Facing;
-                return distance <= c.Radius * c.Radius && (distance == 0 ||
-                    Math.Abs(Math.Atan2(Math.Sin(angle), Math.Cos(angle))) <= c.HalfAngle);
+                return distance <= c.Radius * c.Radius && InAngle(c.Facing, c.HalfAngle);
+            case DonutSector s:
+                return distance >= s.InnerRadius * s.InnerRadius && distance <= s.OuterRadius * s.OuterRadius
+                    && InAngle(s.Facing, s.HalfAngle);
             case Rectangle r:
-                var (sin, cos) = Math.SinCos(r.Facing);
-                var forward = dx * sin + dz * cos;
-                return forward >= 0 && forward <= r.Length && Math.Abs(dx * cos - dz * sin) <= r.Width / 2;
+                var (forward, side) = Local(r.Facing);
+                return forward >= 0 && forward <= r.Length && Math.Abs(side) <= r.Width / 2;
+            case CenteredRectangle r:
+                var (along, across) = Local(r.Facing);
+                return Math.Abs(along) <= r.Length / 2 && Math.Abs(across) <= r.Width / 2;
+            case Cross c:
+                var (a, b) = Local(c.Facing);
+                return (Math.Abs(a) <= c.ArmLength && Math.Abs(b) <= c.Width / 2)
+                    || (Math.Abs(b) <= c.ArmLength && Math.Abs(a) <= c.Width / 2);
             default: throw new ArgumentException("未知判定形状", nameof(area));
+        }
+
+        (double Forward, double Side) Local(double facing)
+        {
+            var (sin, cos) = Math.SinCos(facing);
+            return (dx * sin + dz * cos, dx * cos - dz * sin);
+        }
+
+        bool InAngle(double facing, double halfAngle)
+        {
+            var angle = origin.AngleTo(p) - facing;
+            return distance == 0 || Math.Abs(Math.Atan2(Math.Sin(angle), Math.Cos(angle))) <= halfAngle;
         }
     }
 
@@ -55,7 +96,7 @@ internal sealed class Checks(ScriptRuntime runtime) : IChecks
     public IReadOnlyList<IPlayer> Inside(Area area, IReadOnlyList<IPlayer> candidates)
     {
         Validate(area);
-        return Players(candidates).Where(p => Contains(area, p.Position)).ToArray();
+        return Players(candidates).Where(p => ContainsPoint(area, p.Position)).ToArray();
     }
 
     public TowerResult Tower(Area area, IReadOnlyList<IPlayer> candidates, int min, int? max = null)

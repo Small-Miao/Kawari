@@ -244,7 +244,7 @@ pub(super) fn apply(
                 Some(TickDamageSnapshot {
                     base_amount: c
                         .modifiers
-                        .apply_base_damage(stats.calc_physical_damage(u32::from(potency))),
+                            .snapshot_base_damage(stats.calc_physical_damage(u32::from(potency))),
                     roll_modifiers: roll,
                 }),
                 c.caster,

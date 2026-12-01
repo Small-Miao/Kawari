@@ -100,6 +100,7 @@ foreach(var count in new[]{1,8})
 }
 NativeTrackRegression.Run(Check);
 AuthorApiRegression.Run(Check);
+M8sPhaseOneRegression.Run(Check, Submit, () => trace.WriteLine());
 MarkedTowerRegression.Run(loader, root, Check, Submit, () => trace.WriteLine());
 trace.Flush();
 Console.WriteLine($"PASS {checks} assertions; {sequence} native batches; {loader.Definitions.Count} regression timelines");

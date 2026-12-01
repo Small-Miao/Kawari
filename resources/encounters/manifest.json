@@ -1,13 +1,29 @@
 {
-  "host": "controllers/EncounterHost/bin/Release/net10.0/EncounterHost.exe",
-  "definitions": "resources/encounters/Definitions",
-  "resource_data": {
-    "1094": "ResourceData/z3oy.json"
-  },
-  "contents": {
-    "z3oy":{
-        "definition":"dev.firstduty",
-        "flag": 1
+    "host": "controllers/EncounterHost/bin/Release/net10.0/EncounterHost.exe",
+    "definitions": "resources/encounters/Definitions",
+    "resource_data": {
+        "1094": "ResourceData/z3oy.json"
+    },
+    "contents": {
+        "x6ra_2": {
+            "definition": "x6ra_2.new",
+            "flag": 0
+        },
+        "x6r8_2": {
+            "definition": "x6r8_2.new",
+            "flag": 1,
+            "EntrySpawn": {
+                "x": 100.0,
+                "y": 0.0,
+                "z": 108.0,
+                "facing": 3.141593
+            },
+            "WipeRespawn": {
+                "x": 100.0,
+                "y": 0.0,
+                "z": 108.0,
+                "facing": 3.141593
+            }
+        }
     }
-  }
 }

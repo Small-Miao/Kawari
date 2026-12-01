@@ -1442,6 +1442,9 @@ fn execute_summoner_pet_magic_attack(
         return false;
     }
 
+    damage = (f64::from(damage)
+        * instance.find_actor(owner_id).map_or(1.0, |actor| actor.encounter_damage_multiplier(None)))
+        .floor() as u32;
     if let Some(target) = instance.find_actor_mut(target_id) {
         if let Some(hate_list) = target.npc_hate_list_mut() {
             crate::server::enmity::add(hate_list, owner_id, u64::from(damage));
@@ -1703,6 +1706,7 @@ pub(crate) fn process_slipstream_lingering_tick(
         .collect();
 
     let mut hit_targets = Vec::new();
+    let multiplier = instance.find_actor(owner_id).map_or(1.0, |actor| actor.encounter_damage_multiplier(None));
     for target_id in targets {
         let (damage, _) = instance
             .find_actor(owner_id)
@@ -1714,6 +1718,7 @@ pub(crate) fn process_slipstream_lingering_tick(
                 }
             })
             .unwrap_or((base_damage, Default::default()));
+        let damage = (f64::from(damage) * multiplier).floor() as u32;
 
         if let Some(target) = instance.find_actor_mut(target_id) {
             if let Some(hate_list) = target.npc_hate_list_mut() {
@@ -3440,7 +3445,13 @@ mod tests {
                     timeline_position: 0,
                     hate_list: HashMap::new(),
                     currently_invulnerable: false,
+                    show_in_enemy_list: true,
                     ai_paused: false,
+                    auto_attack_enabled: true,
+                    next_auto_attack_tick: None,
+                    auto_attack_damage: None,
+                    auto_attack_range: None,
+                    engage_range: None,
                     targetable: true,
                     visible: true,
                     cast_locked: false,

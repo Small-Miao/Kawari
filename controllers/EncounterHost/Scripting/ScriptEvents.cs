@@ -7,21 +7,41 @@ internal sealed partial class ScriptScope
     public StatusApplicationId ApplyStatus(IPlayer target, StatusKey status, IActor source, TimeSpan duration, ushort stacks = 0)
     {
         EnsureActive();
-        var receiver = Runtime.RequireLocal(target);
+        var receiver = (PlayerHandle)Runtime.RequireLocal(target);
         var caster = Runtime.RequireLocal(source);
         var native = Runtime.Resources.Statuses[status];
         if (native == 0) throw new InvalidDataException($"无效状态 {status.Key}");
         ScriptRuntime.ValidateDuration(duration);
+        var targetRef = receiver.Require();
+        var sourceRef = caster.Require();
+        var id = TrackStatusApplication(receiver, status, source);
+        Runtime.Context.D.Emit("apply_script_status", targetRef, native, stacks, duration.TotalSeconds, sourceRef, id.Serial);
+        return id;
+    }
+
+    private StatusApplicationId TrackStatusApplication(PlayerHandle target, StatusKey status, IActor source)
+    {
         var serial = Runtime.NewId();
         var id = new StatusApplicationId(serial.Instance, serial.Round, serial.Serial);
-        Runtime.Context.D.Emit("apply_script_status", receiver.Require(), native, stacks, duration.TotalSeconds, caster.Require(), id.Serial);
-        var pending = new ScriptRuntime.Application(id, status, receiver.Id, caster.Id, this);
+        var pending = new ScriptRuntime.Application(id, status, target.Id, source.Id, this)
+        {
+            Recipient = target
+        };
         Runtime.Applications.Add(id.Serial, pending);
         pending.Lease = Own(() =>
         {
+            pending.StopPeriodic();
+            while (pending.Modifiers.Count != 0) pending.Modifiers[^1].Dispose();
             if (Runtime.Applications.Remove(id.Serial))
                 Runtime.Context.D.Emit("remove_script_status", id.Serial);
         });
+        if (Runtime.Resources.StatusBehaviors.TryGetValue(status, out var behavior))
+        {
+            var context = new StatusContext(this, id, status, target, source);
+            pending.BehaviorContext = context;
+            if (behavior.Periodic is {} periodic)
+                OnStatusTick(id, TimeSpan.FromSeconds(periodic.Seconds), tick => periodic.Handler(context, tick));
+        }
         return id;
     }
 
@@ -38,11 +58,46 @@ internal sealed partial class ScriptScope
         EnsureActive();
         if (!Matches(application)) return false;
         Runtime.Applications[application.Serial].Removing = true;
+        Runtime.Applications[application.Serial].StopPeriodic();
         Runtime.Context.D.Emit("remove_script_status", application.Serial);
         return true;
     }
     private bool Matches(StatusApplicationId id) => Runtime.Applications.TryGetValue(id.Serial, out var entry)
         && entry.Id == id && entry.Owner == this && !entry.Removing;
+
+    public IDisposable OnStatusTick(StatusApplicationId application, TimeSpan interval, Action<StatusTick> handler)
+    {
+        EnsureActive();
+        ArgumentNullException.ThrowIfNull(handler);
+        ScriptRuntime.ValidateDuration(interval);
+        if (!Matches(application))
+            throw new ArgumentException("周期判定需要本作用域施加的有效状态", nameof(application));
+        var entry = Runtime.Applications[application.Serial];
+        var target = entry.Recipient!;
+        IDisposable? timer = null;
+        ResourceLease? subscription = null;
+        var count = 0;
+        void Schedule() => timer = After(interval, () =>
+        {
+            if (!target.IsAlive)
+            {
+                subscription!.Dispose();
+                return;
+            }
+            handler(new StatusTick(entry.Id, entry.Status, target, entry.Source, ++count, entry.Stack));
+            if (subscription!.Active) Schedule();
+        });
+        subscription = Own(() =>
+        {
+            entry.StartPeriodic -= Schedule;
+            entry.Periodic.Remove(subscription!);
+            timer?.Dispose();
+        });
+        entry.Periodic.Add(subscription);
+        if (entry.Seen) Schedule();
+        else entry.StartPeriodic += Schedule;
+        return subscription;
+    }
 }
 
 internal sealed partial class ScriptRuntime
@@ -54,6 +109,15 @@ internal sealed partial class ScriptRuntime
         public bool Removing;
         public int Stack;
         public uint Revision;
+        public PlayerHandle? Recipient;
+        public StatusContext? BehaviorContext;
+        public Action? StartPeriodic;
+        public List<ResourceLease> Periodic { get; } = [];
+        public List<ResourceLease> Modifiers { get; } = [];
+        public void StopPeriodic()
+        {
+            while (Periodic.Count != 0) Periodic[^1].Dispose();
+        }
     }
     internal Dictionary<ulong, Application> Applications { get; } = [];
     private readonly Dictionary<(uint Actor, ushort Status, uint Source), Application> observed = [];
@@ -155,13 +219,23 @@ internal sealed partial class ScriptRuntime
         if (gained)
         {
             int stack = e.GetProperty("param").GetUInt16();
-            if (!entry.Seen) Enqueue(new StatusGained(entry.Id, entry.Status, entry.Target, entry.Source, entry.Revision));
+            if (!entry.Seen)
+            {
+                entry.Seen = true;
+                entry.Stack = stack;
+                Enqueue(new StatusGained(entry.Id, entry.Status, entry.Target, entry.Source, entry.Revision));
+                var start = entry.StartPeriodic;
+                entry.StartPeriodic = null;
+                start?.Invoke();
+                if (!entry.Removing && entry.BehaviorContext is {} context &&
+                    Resources.StatusBehaviors[entry.Status].OnGained is {} onGained)
+                    entry.Owner.Invoke("状态获得", () => onGained(context));
+            }
             else
             {
                 Enqueue(new StatusRefreshed(entry.Id, TimeSpan.FromSeconds(e.GetProperty("duration").GetDouble()), entry.Revision));
                 if (entry.Stack != stack) Enqueue(new StatusStacksChanged(entry.Id, entry.Stack, stack, entry.Revision));
             }
-            entry.Seen = true;
             entry.Stack = stack;
             return;
         }
@@ -169,7 +243,11 @@ internal sealed partial class ScriptRuntime
         var position = e.GetProperty("pos");
         var reason = Enum.TryParse<RemoveReason>(e.GetProperty("reason").GetString(), true, out var parsed)
             ? parsed : RemoveReason.Unknown;
-        Enqueue(new StatusRemoved(entry.Id, entry.Status, entry.Target, entry.Source,
-            new Position(position[0].GetDouble(), position[1].GetDouble(), position[2].GetDouble()), reason, entry.Revision));
+        var removed = new StatusRemoved(entry.Id, entry.Status, entry.Target, entry.Source,
+            new Position(position[0].GetDouble(), position[1].GetDouble(), position[2].GetDouble()), reason, entry.Revision);
+        Enqueue(removed);
+        if (reason == RemoveReason.Expired && entry.Seen && entry.BehaviorContext is {} expiredContext &&
+            Resources.StatusBehaviors[entry.Status].OnExpired is {} onExpired)
+            entry.Owner.Invoke("状态到期", () => onExpired(expiredContext, removed));
     }
 }

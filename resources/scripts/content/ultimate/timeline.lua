@@ -37,6 +37,17 @@ function M.new(definition)
 end
 function M:start() self.active=true;self.index=1;self.elapsed=0;self.entered=false;self.callback_cursor=1;self.last_time=0 end
 function M:cancel() self.active=false;self.entered=false;self.callback_cursor=1 end
+function M:next_deadline(now)
+    if not self.active then return math.huge end
+    local entry = self.nodes[self.index]
+    local node = entry.definition
+    local finish = self.elapsed + node.duration
+    local due = finish > now + EPSILON and finish or math.huge
+    if node.wait_until then due = math.min(due, self.elapsed + node.timeout) end
+    local cue = entry.callbacks[self.callback_cursor]
+    if cue then due = math.min(due, self.elapsed + cue.at) end
+    return due
+end
 function M:update(d,now,context,legacy_context)
     -- 保留既有 P2 调用的第四个上下文参数；不再接收或分发录像事件。
     context=legacy_context or context or {}

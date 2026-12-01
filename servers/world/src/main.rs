@@ -1652,6 +1652,15 @@ async fn process_packet(
                                     trigger.clone(),
                                 )).await;
                             }
+                            ClientTriggerCommand::FinishZoning { position_change_type: 25, .. }
+                            | ClientTriggerCommand::FinishZoning { location_change_type: 25, .. }
+                                if connection.zone_in_confirmed =>
+                            {
+                                connection.handle.send(ToServer::ClientTrigger(
+                                    connection.id, connection.player_data.character.actor_id, trigger.clone(),
+                                )).await;
+                                connection.teleport_reason = TeleportReason::NotSpecified;
+                            }
                             ClientTriggerCommand::FinishZoning { .. } => {
                                 if !connection.zone_in_confirmed {
                                     connection
@@ -5556,8 +5565,15 @@ async fn client_loop(
     }
 }
 
-async fn root() -> String {
-    "1".to_string()
+async fn world_health(handle: ServerHandle) -> (axum::http::StatusCode, &'static str) {
+    let (reply, received) = oneshot::channel();
+    if handle.chan.try_send(ToServer::HealthCheck(reply)).is_ok()
+        && matches!(tokio::time::timeout(std::time::Duration::from_secs(2), received).await, Ok(Ok(())))
+    {
+        (axum::http::StatusCode::OK, "1")
+    } else {
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "0")
+    }
 }
 
 fn main() {
@@ -5598,8 +5614,8 @@ async fn async_main() {
 
     let (handle, _) = spawn_main_loop(game_data.clone(), database.clone());
 
-    // This is a static healthcheck meant for the Kawari Toolbox plugin.
-    let app = Router::new().route("/healthcheck", get(root));
+    let health_handle = handle.clone();
+    let app = Router::new().route("/healthcheck", get(move || world_health(health_handle)));
 
     let mut healthcheck_addr = addr;
     healthcheck_addr.set_port(config.world.healthcheck_port);
@@ -5633,6 +5649,22 @@ async fn async_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn healthcheck_requires_a_reply_from_world() {
+        let (chan, mut queue) = channel(1);
+        let handle = ServerHandle { chan, next_id: Default::default() };
+        let responder = async {
+            let Some(ToServer::HealthCheck(reply)) = queue.recv().await else {
+                panic!("缺少健康检查请求");
+            };
+            reply.send(()).unwrap();
+        };
+        let (healthy, ()) = tokio::join!(world_health(handle.clone()), responder);
+        assert_eq!(healthy, (axum::http::StatusCode::OK, "1"));
+        drop(queue);
+        assert_eq!(world_health(handle).await, (axum::http::StatusCode::SERVICE_UNAVAILABLE, "0"));
+    }
 
     #[test]
     fn hq_flag_is_stripped_from_wire_item_ids() {

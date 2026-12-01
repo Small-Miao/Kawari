@@ -292,12 +292,12 @@ fn native_kefka_solo_and_party_use_recorded_actor_actions_and_reset() {
                 .iter()
                 .any(|t| matches!(t, LuaDirectorTask::CompleteDuty { .. }))
         );
-        d.timeline_command("stop");
+        d.timeline_command("stop", None);
         assert!(d.scheduler.is_empty());
         assert!(d.helpers.is_empty());
         assert!(d.battle_started_at.is_none());
         apply_actor_tasks(&mut d);
-        d.timeline_command("reset");
+        d.timeline_command("reset", None);
         assert!(d.helpers.contains_key("trigger"));
         assert!(d.scheduler.is_empty());
     }
@@ -313,7 +313,7 @@ fn native_reload_validates_before_replacing_active_instance() {
     let bad = std::env::temp_dir().join(format!("kawari-invalid-{}.lua", fastrand::u64(..)));
     std::fs::write(&bad, b"error('invalid candidate')").unwrap();
     d.script_path = Some(bad.to_string_lossy().into());
-    assert!(d.timeline_command("reload").contains("重载失败"));
+    assert!(d.timeline_command("reload", None).contains("重载失败"));
     assert_eq!(d.helpers["trigger"], old);
     assert!(d.tasks.is_empty());
     std::fs::remove_file(bad).unwrap();
@@ -323,7 +323,7 @@ fn native_reload_validates_before_replacing_active_instance() {
             .to_string_lossy()
             .into(),
     );
-    assert!(d.timeline_command("reload").contains("重新加载"));
+    assert!(d.timeline_command("reload", None).contains("重新加载"));
     assert_ne!(d.helpers["trigger"], old);
     assert!(
         d.tasks
@@ -582,10 +582,10 @@ fn ultimate_finals_run_solo_and_party_through_enrage_and_reset() {
                     .iter()
                     .any(|t| matches!(t, LuaDirectorTask::CompleteDuty { .. }))
             );
-            d.timeline_command("stop");
+            d.timeline_command("stop", None);
             apply_actor_tasks(&mut d);
             assert!(d.helpers.is_empty() && d.scheduler.is_empty());
-            d.timeline_command("reset");
+            d.timeline_command("reset", None);
             apply_actor_tasks(&mut d);
             assert!(d.helpers.contains_key("trigger") && d.battle_started_at.is_none());
         }

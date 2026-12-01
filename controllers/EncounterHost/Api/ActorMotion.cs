@@ -4,12 +4,45 @@ public sealed class ActorMotion(EncounterContext context)
 {
     private sealed record Plan(Position? Destination,ActorRef? Target,double Speed,double Distance,bool Face,bool Enmity);
     private readonly Dictionary<ActorRef,Plan> plans=[];
+    private sealed record TimedMove(Position From, Position To, double Facing, double Turn,
+        double Start, double End, Func<bool> Active, Action Finish);
+    private readonly Dictionary<ActorRef,TimedMove> timed=[];
     private readonly Dictionary<ActorRef,double> locks=[];
+    // 仅正在行走的演员需要持续给客户端采样，静止朝向由世界事件刷新。
+    internal double? NextSample(double now)
+    {
+        double? earliest = null;
+        foreach (var move in timed.Values)
+        {
+            var at = Math.Min(now + 1.0 / 30, move.End);
+            earliest = Math.Min(earliest ?? at, at);
+        }
+        foreach (var (actor, plan) in plans)
+        {
+            var until = locks.GetValueOrDefault(actor);
+            if (until <= now && (plan.Face || plan.Speed == 0)) continue;
+            var sample = until > now ? until : now + 1.0 / 30;
+            earliest = Math.Min(earliest ?? sample, sample);
+        }
+        return earliest;
+    }
     private void Set(ActorRef actor,Plan plan)
     {
         if(!double.IsFinite(plan.Speed)||plan.Speed<0||!double.IsFinite(plan.Distance)||plan.Distance<0) throw new ArgumentException("无效运动参数");
         if(plan.Destination is {} p && !(double.IsFinite(p.x)&&double.IsFinite(p.y)&&double.IsFinite(p.z))) throw new ArgumentException("无效坐标");
         plans[actor]=plan; context.D.Ai(actor,false);
+        timed.Remove(actor);
+    }
+    internal void Interpolate(ActorRef actor, Position target, bool turnOnly, double seconds,
+        Func<bool> active, Action finish, double? targetFacing = null)
+    {
+        var from = context.D.Position(actor);
+        var facing = context.D.Rotation(actor);
+        var endFacing = targetFacing ?? (from.DistanceSquared(target) > 1e-8 ? from.AngleTo(target) : facing);
+        var delta = endFacing - facing;
+        Stop(actor);
+        timed[actor] = new(from, turnOnly ? from : target, facing,
+            Math.Atan2(Math.Sin(delta), Math.Cos(delta)), context.Time, context.Time + seconds, active, finish);
     }
     public void MoveTo(ActorRef actor,Position destination,double speed=6) => Set(actor,new(destination,null,speed,0,false,false));
     public void Follow(ActorRef actor,ActorRef target,double speed=6,double distance=3) => Set(actor,new(null,target,speed,distance,false,false));
@@ -17,12 +50,40 @@ public sealed class ActorMotion(EncounterContext context)
     public void FaceEnmity(ActorRef actor) => Set(actor,new(null,null,0,0,true,true));
     public void FaceAggro(ActorRef actor) => FaceEnmity(actor);
     public void LockFacing(ActorRef actor,double until) { if(!double.IsFinite(until)) throw new ArgumentException("无效锁定时间"); locks[actor]=until; }
-    public void Stop(ActorRef actor,bool resumeAi=false) { plans.Remove(actor); locks.Remove(actor); context.D.Ai(actor,resumeAi); }
+    public void Stop(ActorRef actor,bool resumeAi=false) { timed.Remove(actor); plans.Remove(actor); locks.Remove(actor); context.D.Ai(actor,resumeAi); }
     public void Teleport(ActorRef actor,Position pos,double rotation) { Stop(actor); context.D.Move(actor,pos,rotation); }
-    public void Clear() { plans.Clear(); locks.Clear(); }
-    public void Update(double dt,double now)
+    public void Clear() { timed.Clear(); plans.Clear(); locks.Clear(); }
+    internal void Rebase(double offset)
+    {
+        foreach (var (actor, move) in timed.ToArray())
+            timed[actor] = move with { Start = move.Start - offset, End = move.End - offset };
+    }
+    internal void UpdateTimed(double now)
     {
         var d=context.D;
+        foreach (var (actor, move) in timed.ToArray())
+        {
+            if (!ReferenceEquals(timed.GetValueOrDefault(actor), move)) continue;
+            if (!move.Active() || !d.Alive(actor)) { timed.Remove(actor); continue; }
+            var t = Math.Clamp((now - move.Start) / (move.End - move.Start), 0, 1);
+            var pos = t == 1 ? move.To : new Position(
+                move.From.x + (move.To.x - move.From.x) * t,
+                move.From.y + (move.To.y - move.From.y) * t,
+                move.From.z + (move.To.z - move.From.z) * t);
+            var rotation = Math.IEEERemainder(move.Facing + move.Turn * t, 2 * Math.PI);
+            if (pos != d.Position(actor) || Math.Abs(Math.IEEERemainder(rotation - d.Rotation(actor), 2 * Math.PI)) > 1e-6)
+                d.Move(actor, pos, rotation, slide: true);
+            if (now >= move.End)
+            {
+                timed.Remove(actor);
+                move.Finish();
+            }
+        }
+    }
+    public void Update(double dt,double now)
+    {
+        UpdateTimed(now);
+        var d = context.D;
         foreach(var (actor,plan) in plans.ToArray())
         {
             if(!d.Alive(actor)) { plans.Remove(actor); locks.Remove(actor); continue; }

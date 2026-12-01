@@ -10,6 +10,7 @@ use crate::{
     lua::{KawariLua, KawariLuaState, LuaContent, LuaPlayer, LuaZone},
     server::{
         WorldServer,
+        actor::NetworkedActor,
         combat_state::PlayerCombatState,
         instance::Instance,
         network::{DestinationNetwork, NetworkState},
@@ -315,6 +316,11 @@ fn remove_source_locked(network:&mut NetworkState,instance:&mut Instance,actor_i
         }
         let token = director.runtime.script_statuses.remove(&(actor_id,effect_id,source));
         director.record_status_change(super::director::StatusChange { actor:actor_id, effect, gained:false },token,reason,position);
+        if let Some(token) = token
+            && let Some(NetworkedActor::Player { encounter_damage, .. }) = instance.find_actor_mut(actor_id)
+        {
+            encounter_damage.retain(|_, modifier| modifier.status != Some(token));
+        }
     }
     super::director::authoring::update_status_scope(instance, actor_id, effect_id);
     network.send_ac_in_range_inclusive_instance(

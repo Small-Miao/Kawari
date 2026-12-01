@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    f32::consts::PI,
+    f32::consts::{FRAC_PI_4, PI, TAU},
     sync::Arc,
     time::Duration,
 };
@@ -41,6 +41,115 @@ const ENEMY_LEASH_RANGE: f32 = 30.0;
 const PET_FOLLOW_DISTANCE: f32 = 4.0;
 /// Where the pet comes to rest relative to its owner when it repositions.
 const PET_FOLLOW_STOP: f32 = 2.0;
+const ENEMY_CHASE_STEP: f32 = 2.0;
+const ENEMY_TURN_STEP: f32 = FRAC_PI_4;
+const AUTO_ATTACK_FACING_TOLERANCE: f32 = PI / 36.0;
+const ENEMY_AUTO_ATTACK_INTERVAL: i64 = (ENEMY_AUTO_ATTACK_RATE + 1) * 2;
+// 低于一个位置包的量化步长，容纳导航网格投影和浮点舍入误差。
+const CHASE_EPSILON: f32 = 0.001;
+
+pub(super) fn acquire_target(
+    state: &mut NpcState, current: &mut Option<ObjectId>, spawn: &mut SpawnNpc, target: ObjectId,
+) {
+    *state = NpcState::Hate;
+    *current = Some(target);
+    spawn.common.target_id.object_id = target;
+    spawn.common.combat_tagger_id.object_id = target;
+    spawn.common.combat_tag_type = 1;
+    spawn.character_data_flags.insert(CharacterDataFlag::IN_COMBAT);
+}
+
+pub(super) fn broadcast_aggro(network: &mut NetworkState, instance: &Instance, npc: ObjectId, target: ObjectId) {
+    let target_id = ObjectTypeId { object_id: target, object_type: ObjectTypeKind::None };
+    network.send_in_range_instance(npc, instance,
+        FromServer::ActorControlTarget(npc, target_id, ActorControlCategory::SetTarget {}),
+        DestinationNetwork::ZoneClients);
+    network.send_ac_in_range_instance(instance, npc, ActorControlCategory::SetBattle { battle: true });
+    let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::FirstAttack {
+        unk1: 1, unk2: 0, combat_tagger: target, unk3: 0,
+    });
+    network.send_in_range_inclusive_instance(npc, instance,
+        FromServer::PacketSegment(ipc, npc), DestinationNetwork::ZoneClients);
+}
+
+fn chase_step(start: Vec3, path: &[Vec3], mut distance: f32) -> Vec3 {
+    let mut position = start;
+    // Detour returns the projected starting point first.
+    for &waypoint in path.iter().skip(1) {
+        let offset = waypoint - position;
+        let length = offset.length();
+        if length > distance {
+            return position + offset * (distance / length);
+        }
+        position = waypoint;
+        distance -= length;
+    }
+    position
+}
+
+fn face(from: Vec3, to: Vec3) -> f32 {
+    let rotation = (to.x - from.x).atan2(to.z - from.z);
+    if rotation >= PI { -PI } else { rotation }
+}
+
+fn chase_rotation(origin: Vec3, next: Vec3, target: Vec3, current: f32) -> f32 {
+    for point in [next, target] {
+        if (point.x - origin.x).hypot(point.z - origin.z) > CHASE_EPSILON {
+            return face(origin, point);
+        }
+    }
+    current
+}
+
+fn facing_delta(current: f32, desired: f32) -> f32 {
+    (desired - current + PI).rem_euclid(TAU) - PI
+}
+
+fn turn_towards(current: f32, desired: f32) -> f32 {
+    let delta = facing_delta(current, desired);
+    if delta.abs() <= ENEMY_TURN_STEP {
+        desired
+    } else {
+        facing_delta(0.0, current + ENEMY_TURN_STEP.copysign(delta))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enemy_chase_uses_new_direction_and_walks_around_waypoints() {
+        let start = Vec3::ZERO;
+        let first = chase_step(start, &[start, Vec3::X * 9.0], ENEMY_CHASE_STEP);
+        assert_eq!(first, Vec3::X * 2.0);
+        let corner = first + Vec3::Z;
+        let moved = chase_step(first, &[first, corner, corner - Vec3::X * 8.0], ENEMY_CHASE_STEP);
+        assert_eq!(moved, Vec3::X + Vec3::Z);
+        assert_eq!(chase_step(moved, &[moved], ENEMY_CHASE_STEP), moved);
+    }
+
+    #[test]
+    fn enemy_chase_keeps_target_facing_at_the_m8s_melee_boundary() {
+        // 来自 x6r8 导航网格：最后一步只改变高度，目标位于负 Z 方向。
+        let origin = Vec3::new(100., 0.08334345, 94.999504);
+        let next = Vec3::new(origin.x, 0.08334346, origin.z);
+        let target = Vec3::new(100., 0., 88.);
+        assert!(origin.distance(target) > 7. && origin.distance(target) <= 7. + CHASE_EPSILON);
+        assert_eq!(chase_rotation(origin, next, target, 0.), -PI);
+        assert_eq!(chase_rotation(origin, next, next, 1.25), 1.25);
+        assert_eq!(chase_rotation(origin, origin + Vec3::X, target, 0.), PI / 2.);
+    }
+
+    #[test]
+    fn enemy_turn_takes_the_shorter_direction_across_pi() {
+        let current = 170_f32.to_radians();
+        let desired = -120_f32.to_radians();
+        let partial = turn_towards(current, desired);
+        assert!((partial.to_degrees() + 145.).abs() < 0.001);
+        assert_eq!(turn_towards(partial, desired), desired);
+    }
+}
 
 /// Updates NPCs in this instance.
 pub fn npc_behavior(
@@ -69,7 +178,10 @@ pub fn npc_behavior(
         let mut actor_moves = Vec::new();
         let enemies = instance.find_possible_enemies();
 
-        let mut target_actor_pos = HashMap::new();
+        let target_actor_pos: HashMap<_, _> = enemies
+            .iter()
+            .map(|&(id, position, _)| (id, position.0))
+            .collect();
 
         // const pass
         for (id, actor) in &instance.actors {
@@ -81,9 +193,11 @@ pub fn npc_behavior(
                 spawn,
                 last_position,
                 state,
+                ai_paused: false,
                 ..
             } = actor
                 && current_target.is_some()
+                && spawn.common.owner_id.is_valid()
                 && *state != NpcState::Dead
                 && spawn.common.health_points > 0
                 && !is_striking_dummy(spawn)
@@ -99,11 +213,6 @@ pub fn npc_behavior(
                 }
 
                 let distance = Vec3::distance(spawn.common.position.0, target_pos);
-
-                let rotate = |from_pos: Vec3, to_pos: Vec3| {
-                    let rotation = f32::atan2(to_pos.x - from_pos.x, to_pos.z - from_pos.z);
-                    if rotation >= PI { -PI } else { rotation }
-                };
 
                 let position;
                 let rotation;
@@ -128,7 +237,7 @@ pub fn npc_behavior(
                     if holds_live_target {
                         rotation = Some(spawn.common.rotation);
                     } else {
-                        rotation = Some(rotate(spawn.common.position.0, target_pos));
+                        rotation = Some(face(spawn.common.position.0, target_pos));
                     }
                 } else if !current_path.is_empty() {
                     // otherwise, Follow current path
@@ -141,13 +250,11 @@ pub fn npc_behavior(
                         next_position,
                         *current_path_lerp,
                     )));
-                    rotation = Some(rotate(current_position, next_position));
+                    rotation = Some(face(current_position, next_position));
                 } else {
                     position = None;
                     rotation = None;
                 }
-
-                target_actor_pos.insert(current_target, target_pos);
 
                 if let Some(position) = position
                     && let Some(rotation) = rotation
@@ -179,12 +286,13 @@ pub fn npc_behavior(
         let mut newly_acquired_targets = Vec::new();
         let mut new_action_requests = Vec::new();
         let mut new_timeline_states = Vec::new();
-        // NPCs that gave up this tick (dragged too far from home): (id, home position).
-        let mut leashed: Vec<(ObjectId, Position)> = Vec::new();
+        // 脱仇的普通 NPC 回出生点，副本首领的 HP 和位置由副本生命周期负责。
+        let mut disengaged: Vec<(ObjectId, Option<Position>)> = Vec::new();
 
         // mut pass
         for (id, actor) in &mut instance.actors {
             if actor.is_action_locked(){continue;}
+            let movement_locked = actor.is_movement_locked();
             if let NetworkedActor::Npc {
                 state,
                 navmesh_path: current_path,
@@ -198,15 +306,19 @@ pub fn npc_behavior(
                 timeline,
                 currently_invulnerable,
                 ai_paused,
+                auto_attack_enabled,
+                next_auto_attack_tick,
+                auto_attack_damage,
+                auto_attack_range,
+                engage_range,
                 cast_locked,
                 ..
             } = actor
                 && *state != NpcState::Dead
                 && spawn.common.health_points > 0
             {
-                // Paused (boss off doing a mechanic) or locked in a cast bar: don't chase, target,
-                // or auto-attack — the boss should freeze while casting, not walk up and melee.
-                if *ai_paused {
+                // 暂停默认行为时保留仇恨，恢复后重新选目标。
+                if *ai_paused || engage_range.is_some() {
                     continue;
                 }
                 // Leash: if a hating NPC has been dragged too far from where it spawned, it
@@ -230,7 +342,7 @@ pub fn npc_behavior(
                     spawn
                         .character_data_flags
                         .remove(CharacterDataFlag::IN_COMBAT);
-                    leashed.push((*id, Position(*spawn_position)));
+                    disengaged.push((*id, Some(Position(*spawn_position))));
                     continue;
                 }
 
@@ -271,17 +383,7 @@ pub fn npc_behavior(
 
                 if highest_hater != *current_target {
                     if let Some(actor_id) = highest_hater {
-                        *state = NpcState::Hate;
-                        *current_target = Some(actor_id);
-                        spawn.common.target_id.object_id = actor_id;
-                        // Persist the combat claim into the spawn so players who enter range later
-                        // (a fresh SpawnNpc) also see the enemy as claimed/red, not just those who
-                        // received the transient FirstAttack ACT below.
-                        spawn.common.combat_tagger_id.object_id = actor_id;
-                        spawn.common.combat_tag_type = 1;
-                        spawn
-                            .character_data_flags
-                            .insert(CharacterDataFlag::IN_COMBAT);
+                        acquire_target(state, current_target, spawn, actor_id);
                         newly_acquired_targets.push(*id);
                     }
                 }
@@ -309,15 +411,7 @@ pub fn npc_behavior(
                             // TODO: hardcoded sensing range
                             if Vec3::distance(position.0, spawn.common.position.0) < 15.0 {
                                 hate_list.entry(*target_id).or_insert(1);
-                                *state = NpcState::Hate;
-                                *current_target = Some(*target_id);
-
-                                spawn.common.target_id.object_id = *target_id;
-                                spawn.common.combat_tagger_id.object_id = *target_id;
-                                spawn.common.combat_tag_type = 1;
-                                spawn
-                                    .character_data_flags
-                                    .insert(CharacterDataFlag::IN_COMBAT);
+                                acquire_target(state, current_target, spawn, *target_id);
                                 newly_acquired_targets.push(*id);
                             }
                         }
@@ -325,7 +419,7 @@ pub fn npc_behavior(
                         // Current target always follows its owner
                         *current_target = Some(spawn.common.owner_id);
                     }
-                } else if !current_path.is_empty() {
+                } else if spawn.common.owner_id.is_valid() && !current_path.is_empty() {
                     let next_position = current_path[0];
                     let current_position = last_position.unwrap_or(spawn.common.position.0);
                     let distance = Vec3::distance(current_position, next_position);
@@ -335,54 +429,70 @@ pub fn npc_behavior(
                 }
 
                 let mut reset_target = false;
-                let can_take_action; // FIXME: this is kind of stupid because enemies can do ranged attacks, etc.
+                let mut can_take_action = false;
+                let mut can_auto_attack = false;
+                let mut facing_target = false;
+                let attack_range = auto_attack_range.unwrap_or(MINIMUM_PATHFINDING_DISTANCE);
                 if let Some(current_target) = current_target {
                     // Check if the enemy is still valid
                     reset_target = !enemies.iter().any(|(id, _, _)| *id == *current_target)
                         || (*state == NpcState::Hate && !hate_list.contains_key(current_target));
 
-                    if !reset_target && target_actor_pos.contains_key(current_target) {
-                        let target_pos = target_actor_pos[current_target];
+                    if !reset_target && let Some(&target_pos) = target_actor_pos.get(current_target) {
                         let distance = Vec3::distance(spawn.common.position.0, target_pos);
-                        let needs_repath =
-                            current_path.is_empty() && distance > MINIMUM_PATHFINDING_DISTANCE;
-                        can_take_action = distance <= MINIMUM_PATHFINDING_DISTANCE;
+                        let tolerance = if spawn.common.owner_id.is_valid() { 0.0 } else { CHASE_EPSILON };
+                        can_take_action = distance <= MINIMUM_PATHFINDING_DISTANCE + tolerance;
+                        let origin = spawn.common.position.0;
+                        let previous_rotation = spawn.common.rotation;
 
-                        let current_pos = spawn.common.position.0;
-                        let mut path: VecDeque<Vec3> = instance
-                            .navmesh
-                            .calculate_path(current_pos, target_pos)
-                            .into();
-
-                        // Detour's findStraightPath always prepends the start position as the first
-                        // node, so `path[0]` is (roughly) where the NPC stood when this was computed.
-                        // The NPC keeps moving every tick, so by the time it follows the path it has
-                        // already advanced past that point — interpolating toward `path[0]` would make
-                        // it crawl *back* to the compute-time start before heading to the real next
-                        // waypoint. Drop that redundant leading node so the path begins at the first
-                        // waypoint the NPC actually needs to move toward.
-                        if path.len() > 1 {
-                            path.pop_front();
+                        if !*cast_locked && !movement_locked && !is_striking_dummy(spawn) {
+                            if spawn.common.owner_id.is_valid() {
+                                if current_path.is_empty() && !can_take_action {
+                                    let path = instance.navmesh.calculate_path(origin, target_pos);
+                                    reset_target = path.is_empty();
+                                    *current_path = VecDeque::from_iter(path.into_iter().skip(1));
+                                    *last_position = Some(origin);
+                                    *current_path_lerp = 0.0;
+                                }
+                            } else {
+                                let chase_range = if *auto_attack_enabled {
+                                    attack_range
+                                } else {
+                                    MINIMUM_PATHFINDING_DISTANCE
+                                };
+                                let position = if distance <= chase_range + tolerance {
+                                    origin
+                                } else {
+                                    let path = instance.navmesh.calculate_path(origin, target_pos);
+                                    let step = ENEMY_CHASE_STEP.min(distance - chase_range);
+                                    chase_step(origin, &path, step)
+                                };
+                                let desired = chase_rotation(origin, position, target_pos, previous_rotation);
+                                let rotation = turn_towards(previous_rotation, desired);
+                                if position != origin || rotation != previous_rotation {
+                                    spawn.common.position = Position(position);
+                                    spawn.common.rotation = rotation;
+                                    actor_moves.push(FromServer::ActorMove(
+                                        *id, Position(position), rotation,
+                                        MoveAnimationType::empty(), MoveAnimationState::empty(), JumpState::empty(),
+                                    ));
+                                }
+                            }
                         }
 
-                        if needs_repath && !*cast_locked {
-                            *current_path = path.clone();
-                            // Anchor the interpolation to where the NPC actually is *now* and restart
-                            // the segment lerp, so the first segment runs cleanly from the NPC's
-                            // current position to the first real waypoint.
-                            *last_position = Some(current_pos);
-                            *current_path_lerp = 0.0;
+                        can_auto_attack = current_target.is_valid()
+                            && spawn.common.target_id.object_id == *current_target
+                            && spawn.common.position.0.distance(target_pos) <= attack_range + tolerance;
+                        if can_auto_attack && !spawn.common.owner_id.is_valid() {
+                            let position = spawn.common.position.0;
+                            let rotation = spawn.common.rotation;
+                            let desired = chase_rotation(position, position, target_pos, rotation);
+                            // 转身前也要对准，避免同一 Tick 的平 A 动作打断最后一步转向。
+                            facing_target = [previous_rotation, rotation].into_iter().all(|facing| {
+                                facing_delta(facing, desired).abs() <= AUTO_ATTACK_FACING_TOLERANCE
+                            });
                         }
-
-                        // Drop the current target if we can't path to them too
-                        if path.is_empty() {
-                            reset_target = true;
-                        }
-                    } else {
-                        can_take_action = false;
                     }
-                } else {
-                    can_take_action = false;
                 }
 
                 // Only update the timeline on exact second marks
@@ -410,7 +520,7 @@ pub fn npc_behavior(
                                         target: spawn.common.target_id,
                                         ..Default::default()
                                     };
-                                    new_action_requests.push((*id, request, cast_time_seconds));
+                                    new_action_requests.push((*id, request, cast_time_seconds, None));
                                 }
                             }
                             TimepointData::TimelineState { states } => {
@@ -423,23 +533,21 @@ pub fn npc_behavior(
                             }
                         }
                     }
+                }
 
-                    // Player pets (owner_id set) must not use enemy timeline auto-attacks.
-                    // Summoner demi Bahamut/Solar already fire their 4×3s skill volleys via
-                    // `schedule_demi_auto_attack` / `process_demi_auto_attack`; those leave
-                    // `target_id` on the pet, which would otherwise also trigger Default.json's
-                    // action 870 and stack a second, wrong auto-attack stream. MCH/SMN pets
-                    // more generally are not hostile BNPC timelines.
-                    if spawn.common.target_id.object_id.is_valid()
-                        && !spawn.common.owner_id.is_valid()
-                        && timeline.autoattack_action_id != 0
-                        && can_take_action
-                    {
-                        // Schedule any pending auto-attacks:
-                        let should_auto_attack = (timeline_position_seconds
-                            % (ENEMY_AUTO_ATTACK_RATE + 1))
-                            == ENEMY_AUTO_ATTACK_RATE;
-                        if should_auto_attack {
+                // 玩家宠物由各职业自己的逻辑调度普攻。
+                if !spawn.common.owner_id.is_valid()
+                    && timeline.autoattack_action_id != 0
+                    && !is_striking_dummy(spawn)
+                {
+                    let tick = *timeline_position;
+                    let due = next_auto_attack_tick.get_or_insert(ENEMY_AUTO_ATTACK_RATE * 2);
+                    if tick >= *due {
+                        if !*auto_attack_enabled || !can_auto_attack {
+                            // 关闭普攻或超出距离时跳过本轮，沿用当前节奏。
+                            let elapsed = tick - *due;
+                            *due = tick + ENEMY_AUTO_ATTACK_INTERVAL - elapsed % ENEMY_AUTO_ATTACK_INTERVAL;
+                        } else if facing_target {
                             let request = ActionRequest {
                                 action_id: timeline.autoattack_action_id,
                                 action_type: ActionType::Action,
@@ -447,7 +555,8 @@ pub fn npc_behavior(
                                 target: spawn.common.target_id,
                                 ..Default::default()
                             };
-                            new_action_requests.push((*id, request, 0.0));
+                            new_action_requests.push((*id, request, 0.0, *auto_attack_damage));
+                            *due = tick + ENEMY_AUTO_ATTACK_INTERVAL;
                         }
                     }
                 }
@@ -475,12 +584,17 @@ pub fn npc_behavior(
                             current_path.clear();
                             *current_path_lerp = 0.0;
                             *last_position = None;
-                            spawn.common.position = Position(*spawn_position);
-                            spawn.common.health_points = spawn.common.max_health_points;
+                            let home = if boss_ids.contains(id) {
+                                None
+                            } else {
+                                spawn.common.position = Position(*spawn_position);
+                                spawn.common.health_points = spawn.common.max_health_points;
+                                Some(spawn.common.position)
+                            };
                             spawn.common.combat_tagger_id = ObjectTypeId::default();
                             spawn.common.combat_tag_type = 0;
                             spawn.character_data_flags.remove(CharacterDataFlag::IN_COMBAT);
-                            leashed.push((*id, Position(*spawn_position)));
+                            disengaged.push((*id, home));
                         }
                         *current_target = None;
                         *state = NpcState::natural_state_of(spawn);
@@ -500,38 +614,40 @@ pub fn npc_behavior(
             }
         }
 
+        if !actor_moves.is_empty() || !disengaged.is_empty() || !newly_acquired_targets.is_empty() {
+            instance.wake_encounter();
+        }
         // inform clients of the NPCs new positions
         for msg in actor_moves {
             // Skip movement for NPCs that leashed this tick — they're being teleported home.
             if let FromServer::ActorMove(msg_id, ..) = &msg
-                && leashed.iter().any(|(leashed_id, _)| leashed_id == msg_id)
+                && disengaged.iter().any(|(id, _)| id == msg_id)
             {
                 continue;
             }
-            let mut network = network.lock();
-            for (handle, _) in network.clients.values_mut() {
-                if handle.send(msg.clone()).is_err() {
-                    //to_remove.push(id);
-                }
+            if let FromServer::ActorMove(id, ..) = &msg {
+                network.lock().send_in_range_instance(*id, instance, msg, DestinationNetwork::ZoneClients);
             }
         }
 
         // Broadcast deaggro + return-home for any NPCs that leashed this tick.
-        for (id, home) in &leashed {
+        for (id, home) in &disengaged {
             let mut network = network.lock();
-            network.send_in_range_instance(
-                *id,
-                instance,
-                FromServer::ActorMove(
+            if let Some(home) = home {
+                network.send_in_range_instance(
                     *id,
-                    *home,
-                    0.0,
-                    MoveAnimationType::empty(),
-                    MoveAnimationState::empty(),
-                    JumpState::empty(),
-                ),
-                DestinationNetwork::ZoneClients,
-            );
+                    instance,
+                    FromServer::ActorMove(
+                        *id,
+                        *home,
+                        0.0,
+                        MoveAnimationType::empty(),
+                        MoveAnimationState::empty(),
+                        JumpState::empty(),
+                    ),
+                    DestinationNetwork::ZoneClients,
+                );
+            }
             network.send_in_range_instance(
                 *id,
                 instance,
@@ -549,9 +665,9 @@ pub fn npc_behavior(
             );
         }
 
-        for (id, request, cast_time) in new_action_requests {
+        for (id, request, cast_time, base_damage) in new_action_requests {
             if cast_time == 0.0 {
-                execute_enemy_action(network.clone(), instance, lua.clone(), id, request);
+                execute_enemy_action(network.clone(), instance, lua.clone(), id, request, base_damage);
             } else {
                 let position;
                 {
@@ -622,46 +738,7 @@ pub fn npc_behavior(
                     && let Some(current_target) = current_target
                     && newly_acquired_targets.contains(id)
                 {
-                    // Send an ACT for a visual indicator, and stuff.
-                    let mut network = network.lock();
-                    let target = ObjectTypeId {
-                        object_id: *current_target,
-                        object_type: ObjectTypeKind::None,
-                    };
-                    network.send_in_range_instance(
-                        *id,
-                        instance,
-                        FromServer::ActorControlTarget(
-                            *id,
-                            target,
-                            ActorControlCategory::SetTarget {},
-                        ),
-                        DestinationNetwork::ZoneClients,
-                    );
-
-                    // TODO: does this need to be set somewhere in CommonSpawn too?
-                    network.send_ac_in_range_instance(
-                        instance,
-                        *id,
-                        ActorControlCategory::SetBattle { battle: true },
-                    );
-
-                    // ...and claim it for the attacker. Without this combat tag the client shows an
-                    // *orange* (unclaimed) nameplate; the claim makes it red. The no-navmesh path
-                    // below does the same — the navmesh path was missing it, so bosses (which use
-                    // the navmesh path) never turned red.
-                    let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::FirstAttack {
-                        unk1: 1,
-                        unk2: 0,
-                        combat_tagger: *current_target,
-                        unk3: 0,
-                    });
-                    network.send_in_range_inclusive_instance(
-                        *id,
-                        instance,
-                        FromServer::PacketSegment(ipc, *id),
-                        DestinationNetwork::ZoneClients,
-                    );
+                    broadcast_aggro(&mut network.lock(), instance, *id, *current_target);
 
                     if let Some(director) = &mut instance.director {
                         director.on_actor_aggro(spawn.common.layout_id);
@@ -691,13 +768,14 @@ pub fn npc_behavior(
                 navmesh_target: current_target,
                 spawn,
                 ai_paused,
+                engage_range,
                 cast_locked,
                 ..
             } = actor
                 && *state != NpcState::Dead
                 && spawn.common.health_points > 0
             {
-                if *ai_paused || *cast_locked {
+                if *ai_paused || engage_range.is_some() || *cast_locked {
                     continue;
                 }
                 let npc_pos = spawn.common.position.0;
@@ -717,14 +795,7 @@ pub fn npc_behavior(
 
                 match highest_hater {
                     Some(target) if *current_target != Some(target) => {
-                        *state = NpcState::Hate;
-                        *current_target = Some(target);
-                        spawn.common.target_id.object_id = target;
-                        spawn.common.combat_tagger_id.object_id = target;
-                        spawn.common.combat_tag_type = 1;
-                        spawn
-                            .character_data_flags
-                            .insert(CharacterDataFlag::IN_COMBAT);
+                        acquire_target(state, current_target, spawn, target);
                         newly_acquired.push((*id, target));
                     }
                     Some(_) => {} // already engaged with this target
@@ -741,12 +812,13 @@ pub fn npc_behavior(
                         spawn
                             .character_data_flags
                             .remove(CharacterDataFlag::IN_COMBAT);
-                        spawn.common.health_points = spawn.common.max_health_points;
-                        disengaged.push((
-                            *id,
-                            spawn.common.health_points,
-                            spawn.common.resource_points,
-                        ));
+                        let refill = if boss_ids.contains(id) {
+                            None
+                        } else {
+                            spawn.common.health_points = spawn.common.max_health_points;
+                            Some((spawn.common.health_points, spawn.common.resource_points))
+                        };
+                        disengaged.push((*id, refill));
                     }
                     None => {}
                 }
@@ -772,42 +844,14 @@ pub fn npc_behavior(
             }
         }
 
+        if !follow_moves.is_empty() || !disengaged.is_empty() || !newly_acquired.is_empty() {
+            instance.wake_encounter();
+        }
         for (npc_id, target_id) in newly_acquired {
-            let mut network = network.lock();
-            let target = ObjectTypeId {
-                object_id: target_id,
-                object_type: ObjectTypeKind::None,
-            };
-            // Select the attacker (target reticle)...
-            network.send_in_range_instance(
-                npc_id,
-                instance,
-                FromServer::ActorControlTarget(npc_id, target, ActorControlCategory::SetTarget {}),
-                DestinationNetwork::ZoneClients,
-            );
-            // ...and flag the NPC as in-battle so its nameplate turns hostile.
-            network.send_ac_in_range_instance(
-                instance,
-                npc_id,
-                ActorControlCategory::SetBattle { battle: true },
-            );
-            // ...and claim it for the attacker. Without this combat tag the client shows an
-            // *orange* (unclaimed/in-combat-with-someone-else) nameplate; the claim makes it red.
-            let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::FirstAttack {
-                unk1: 1,
-                unk2: 0,
-                combat_tagger: target_id,
-                unk3: 0,
-            });
-            network.send_in_range_inclusive_instance(
-                npc_id,
-                instance,
-                FromServer::PacketSegment(ipc, npc_id),
-                DestinationNetwork::ZoneClients,
-            );
+            broadcast_aggro(&mut network.lock(), instance, npc_id, target_id);
         }
 
-        for (npc_id, hp, mp) in disengaged {
+        for (npc_id, refill) in disengaged {
             let mut network = network.lock();
             // Leave battle (nameplate back to neutral)...
             network.send_ac_in_range_instance(
@@ -829,13 +873,15 @@ pub fn npc_behavior(
                 DestinationNetwork::ZoneClients,
             );
             // ...and broadcast the refilled HP so the bar snaps back to full.
-            let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::UpdateHpMpTp { hp, mp, unk: 0 });
-            network.send_in_range_inclusive_instance(
-                npc_id,
-                instance,
-                FromServer::PacketSegment(ipc, npc_id),
-                DestinationNetwork::ZoneClients,
-            );
+            if let Some((hp, mp)) = refill {
+                let ipc = ServerZoneIpcSegment::new(ServerZoneIpcData::UpdateHpMpTp { hp, mp, unk: 0 });
+                network.send_in_range_inclusive_instance(
+                    npc_id,
+                    instance,
+                    FromServer::PacketSegment(ipc, npc_id),
+                    DestinationNetwork::ZoneClients,
+                );
+            }
         }
 
         for (npc_id, position, rotation) in follow_moves {

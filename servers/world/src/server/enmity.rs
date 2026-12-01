@@ -178,6 +178,7 @@ fn percent(value: u64, top: u64, first: bool) -> u8 {
 }
 
 /// 每个敌人每轮只求一次榜首，所有观察者共享这次计算。
+/// 玩家有实际仇恨即有映射条目，值只包含客户端应显示的敌人。
 pub(super) fn collect_haters(instance: &Instance) -> HashMap<ObjectId, Vec<(ObjectId, u8)>> {
     let mut haters: HashMap<ObjectId, Vec<(ObjectId, u8)>> = HashMap::new();
     for (&id, actor) in &instance.actors {
@@ -186,6 +187,7 @@ pub(super) fn collect_haters(instance: &Instance) -> HashMap<ObjectId, Vec<(Obje
             hate_list,
             navmesh_target,
             state,
+            show_in_enemy_list,
             ..
         } = actor
         else {
@@ -202,10 +204,10 @@ pub(super) fn collect_haters(instance: &Instance) -> HashMap<ObjectId, Vec<(Obje
         };
         for (&viewer, &value) in hate_list {
             if value > 0 {
-                haters
-                    .entry(viewer)
-                    .or_default()
-                    .push((id, percent(value, top, first == viewer)));
+                let visible = haters.entry(viewer).or_default();
+                if *show_in_enemy_list {
+                    visible.push((id, percent(value, top, first == viewer)));
+                }
             }
         }
     }

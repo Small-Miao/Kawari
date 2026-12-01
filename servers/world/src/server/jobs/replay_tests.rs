@@ -32,6 +32,29 @@ struct Fixture {
 
 #[tokio::test]
 #[ignore = "需要当前国服客户端 SqPack"]
+async fn mount_summon_does_not_start_spell_recast() {
+    let f = Fixture::new(24);
+    {
+        let mut world = f.world.lock();
+        let Some(NetworkedActor::Player { remove_cooldowns, .. }) =
+            world.instances[0].find_actor_mut(f.owner) else { panic!("缺少测试玩家") };
+        *remove_cooldowns = false;
+    }
+    // 坐骑编号与治疗技能编号重叠。召唤坐骑应进入读条且保留技能冷却状态。
+    assert!(crate::server::action::handle_action_messages(
+        f.world.clone(), f.game.clone(), f.network.clone(), f.lua.clone(),
+        &crate::ToServer::ActionRequest(ClientId::default(), f.owner, ActionRequest {
+            action_type: ActionType::Mount, action_id: 120, ..Default::default()
+        }),
+    ));
+    let world = f.world.lock();
+    let Some(NetworkedActor::Player { combat_state, .. }) =
+        world.instances[0].find_actor(f.owner) else { panic!("缺少测试玩家") };
+    assert!(combat_state.cooldowns.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+#[ignore = "需要当前国服客户端 SqPack"]
 async fn cn_enmity_healing_target_switch_and_departure() {
     use crate::server::{enmity, enmity::collect_haters, process_regen_tick, set_character_mode};
     use kawari::{common::CharacterMode, ipc::zone::SpawnNpc};

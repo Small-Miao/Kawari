@@ -834,7 +834,7 @@ pub(in crate::server) fn apply_area_action(
     );
     if action == CIRCLE_OF_SCORN {
         let snapshot = TickDamageSnapshot {
-            base_amount: modifiers.apply_base_damage(parameters.calc_physical_damage(30)),
+            base_amount: modifiers.snapshot_base_damage(parameters.calc_physical_damage(30)),
             roll_modifiers: modifiers.roll,
         };
         for (target, row) in &mut result.targets {

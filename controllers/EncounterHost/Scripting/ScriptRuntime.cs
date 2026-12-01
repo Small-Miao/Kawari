@@ -6,6 +6,7 @@ internal sealed partial class ScriptRuntime : IParty
     private readonly Queue<IEncounterEvent> events = new();
     private readonly Dictionary<uint, PlayerHandle> players = [];
     private int dispatchCount;
+    private bool partyReady;
 
     internal EncounterContext Context { get; }
     internal ScriptResources Resources => Context.Definition.Resources!;
@@ -81,6 +82,12 @@ internal sealed partial class ScriptRuntime : IParty
             if (actor is ScriptActor controlled && Context.D.Snapshot(actor.Wire) is {} snapshot)
                 controlled.Read(snapshot);
         }
+    }
+    internal void ReadPartyReady(bool ready)
+    {
+        if (ready && !partyReady && Round.Active)
+            Enqueue(new PartyCutscenesFinished());
+        partyReady = ready;
     }
     internal void Dispatch()
     {

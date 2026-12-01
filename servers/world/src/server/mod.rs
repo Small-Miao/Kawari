@@ -21,7 +21,7 @@ use crate::{
         actor::{NetworkedActor, NpcState},
         chat::handle_chat_messages,
         director::{
-            DirectorData, PendingAoe, director_tick, encounter_tick, handle_director_messages,
+            DirectorData, PendingAoe, confirm_script_hit, drive_encounter, handle_director_messages,
             resolve_aoe,
         },
         effect::{
@@ -68,6 +68,7 @@ mod actor;
 mod chat;
 pub(crate) mod combat_state;
 mod director;
+mod duty_wipe;
 mod effect;
 mod enmity;
 mod instance;
@@ -163,11 +164,13 @@ fn sync_player_hated_by(
 /// broadcast). Call it after inserting into `commenced_actors` (on commence) and after removing a
 /// player actor (on leave/disconnect), so a not-yet-commenced leaver stops blocking the survivors.
 fn commence_duty_for_all(instance: &mut Instance, network: &mut NetworkState) -> bool {
+    instance.wake_encounter();
     if instance.duty_commenced || !instance.all_players_commenced() {
         return false;
     }
 
     instance.duty_commenced = true;
+    instance.duty_started_at = Some(Instant::now());
 
     // Broadcast the "Duty Commenced" text + duty timer to everyone in the instance, synchronized to
     // this all-commenced gate instead of firing per-player as each entry cutscene ends. Mirrors the
@@ -564,7 +567,11 @@ impl WorldServer {
             FilesystemConfig::locate_script_file(&format!("content/{content_short_name}.lua"));
 
         let external = match director::external::Controller::for_content(&content_short_name) {
-            Ok(controller) => controller,
+            Ok(Some((controller, spawn_points))) => {
+                instance.duty_spawn_points = spawn_points;
+                Some(controller)
+            }
+            Ok(None) => None,
             Err(error) => {
                 tracing::error!("C# 副本加载失败: {error}");
                 Some(director::external::Controller::disabled(error))
@@ -633,6 +640,7 @@ impl WorldServer {
                 director.setup();
 
                 instance.director = Some(director);
+                instance.wake_encounter();
             }
         }
 
@@ -973,7 +981,7 @@ fn process_regen_tick(network: Arc<Mutex<NetworkState>>, instance: &mut Instance
                     .as_ref()
                     .map(|p| {
                         let (base, roll_modifiers) = if let Some(snapshot) = tick.damage_snapshot {
-                            (snapshot.base_amount, snapshot.roll_modifiers)
+                            (source_damage_modifiers.apply_encounter_damage(snapshot.base_amount), snapshot.roll_modifiers)
                         } else {
                             let base = p.calc_magical_damage(tick.potency as u32);
                             (
@@ -985,12 +993,13 @@ fn process_regen_tick(network: Arc<Mutex<NetworkState>>, instance: &mut Instance
                         apply_target_player_mitigation(rolled, Some(actor), DamageType::Magic)
                             as i64
                     })
-                    .unwrap_or((tick.potency / 2) as i64),
+                    .unwrap_or_else(|| (f64::from(tick.potency / 2)
+                        * actor.encounter_damage_multiplier(Some(DamageType::Magic))).floor() as u32 as i64),
                 TickEffectKind::DamagePhysical => source_params
                     .as_ref()
                     .map(|p| {
                         let (base, roll_modifiers) = if let Some(snapshot) = tick.damage_snapshot {
-                            (snapshot.base_amount, snapshot.roll_modifiers)
+                            (source_damage_modifiers.apply_encounter_damage(snapshot.base_amount), snapshot.roll_modifiers)
                         } else {
                             let base = p.calc_physical_damage(tick.potency as u32);
                             (
@@ -1002,7 +1011,8 @@ fn process_regen_tick(network: Arc<Mutex<NetworkState>>, instance: &mut Instance
                         apply_target_player_mitigation(rolled, Some(actor), DamageType::Physical)
                             as i64
                     })
-                    .unwrap_or((tick.potency / 2) as i64),
+                    .unwrap_or_else(|| (f64::from(tick.potency / 2)
+                        * actor.encounter_damage_multiplier(Some(DamageType::Physical))).floor() as u32 as i64),
                 TickEffectKind::Heal => {
                     ((source_params
                         .as_ref()
@@ -1179,9 +1189,9 @@ fn schedule_pending_aoes(
         let data = data.clone();
         let network = network.clone();
         let source_id = aoe.source_id;
-        let delay = Duration::from_secs_f32(aoe.delay.max(0.0));
+        let due = tokio::time::Instant::now() + Duration::from_secs_f32(aoe.delay.max(0.0));
         tokio::task::spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep_until(due).await;
             let mut data = data.lock();
             let Some(instance) = data.find_actor_instance_mut(source_id) else {
                 return;
@@ -1201,7 +1211,6 @@ fn server_logic_tick(
     let mut actors_to_fake_zone_jump = Vec::new();
     let mut actors_to_refresh_effects = Vec::new();
     let mut expired_effects = Vec::new();
-    let mut pending_aoes: Vec<PendingAoe> = Vec::new();
 
     {
         let mut data = data.lock();
@@ -1219,12 +1228,9 @@ fn server_logic_tick(
         }
 
         for instance in &mut data.instances {
-            npc_behavior::npc_behavior(
-                network.clone(),
-                lua.clone(),
-                gamedata.clone(),
-                instance,
-            );
+            if instance.duty_wipe.is_none() {
+                npc_behavior::npc_behavior(network.clone(), lua.clone(), gamedata.clone(), instance);
+            }
             let haters = enmity::collect_haters(instance);
 
             let mut actors_now_gimmick_jumping = Vec::new();
@@ -1632,8 +1638,7 @@ fn server_logic_tick(
                 } = actor
                 {
                     let is_dead = spawn.common.health_points == 0;
-                    let in_combat =
-                        haters.get(id).is_some_and(|entries| !entries.is_empty()) && !is_dead;
+                    let in_combat = haters.contains_key(id) && !is_dead;
 
                     // Toggle the player's battle state when their aggro status changes — this is
                     // what makes the client draw the weapon and play combat music. Only send on a
@@ -1729,8 +1734,6 @@ fn server_logic_tick(
                 }
             }
 
-            // Process any director tasks for this instance.
-            pending_aoes.extend(director_tick(network.clone(), gamedata.clone(), instance));
 
             {
                 let mut network = network.lock();
@@ -1777,8 +1780,6 @@ fn server_logic_tick(
         }
     }
 
-    // Schedule precise timers for any AoEs queued this tick, now that the data lock is released.
-    schedule_pending_aoes(data.clone(), network.clone(), pending_aoes);
 
     for id in actors_to_update_hp_mp {
         let mut data = data.lock();
@@ -1811,6 +1812,19 @@ fn server_logic_tick(
             0,
             0,
         );
+    }
+}
+
+static TASK_QUEUE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+async fn wait_for_work(wake: &tokio::sync::Notify, next: Option<Instant>) {
+    if let Some(deadline) = next {
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep_until(deadline.into()) => {}
+        }
+    } else {
+        wake.notified().await;
     }
 }
 
@@ -1857,25 +1871,41 @@ pub async fn server_main_loop(
                     game_data.clone(),
                 );
 
-                // Execute list of queued tasks
+            }
+        });
+    }
+
+    {
+        let data = data.clone();
+        let network = network.clone();
+        let game_data = game_data.clone();
+        let lua = lua.clone();
+        tokio::task::spawn(async move {
+            loop {
+                let mut next = None;
                 {
                     let mut tasks_to_execute = Vec::new();
 
                     // Gather list of tasks to execute
                     {
                         let mut data = data.lock();
-                        for (i, instance) in data.instances.iter_mut().enumerate() {
-                            for task in &instance.queued_task {
-                                if task.point <= Instant::now() {
-                                    tasks_to_execute.push((i, task.clone()));
+                        let now = Instant::now();
+                        for instance in &mut data.instances {
+                            let id = instance.instance_id;
+                            instance.queued_task.retain(|task| {
+                                if task.point <= now {
+                                    tasks_to_execute.push((id, task.clone()));
+                                    false
+                                } else {
+                                    next = Some(next.map_or(task.point, |at: Instant| at.min(task.point)));
+                                    true
                                 }
-                            }
-                            // Keep all tasks that happen in the future.
-                            instance.queued_task.retain(|x| x.point > Instant::now());
+                            });
                         }
                     }
 
-                    for (instance_index, task) in &tasks_to_execute {
+                    tasks_to_execute.sort_by_key(|(_, task)| task.point);
+                    for (instance_id, task) in &tasks_to_execute {
                         match &task.data {
                             QueuedTaskData::CastAction {
                                 request,
@@ -1895,21 +1925,28 @@ pub async fn server_main_loop(
                             }
                             QueuedTaskData::CastEnemyAction { request, .. } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     execute_enemy_action(
                                         network.clone(),
                                         instance,
                                         lua.clone(),
                                         task.from_actor_id,
                                         request.clone(),
+                                        None,
                                     );
+                                }
+                            }
+                            QueuedTaskData::ScriptHitConfirmation { guard, global_sequence, target_index } => {
+                                let mut data = data.lock();
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
+                                    confirm_script_hit(network.clone(), instance, task.from_actor_id, *guard, *global_sequence, *target_index);
                                 }
                             }
                             QueuedTaskData::DeadFadeOut { actor_id } => {
                                 let mut data = data.lock();
 
                                 let mut network = network.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     network.send_ac_in_range_instance(
                                         instance,
                                         *actor_id,
@@ -2005,7 +2042,7 @@ pub async fn server_main_loop(
                                 let mut network = network.lock();
                                 let mut game_data = game_data.lock();
 
-                                let from_id = network.find_by_actor(task.from_actor_id).unwrap();
+                                let Some(from_id) = network.find_by_actor(task.from_actor_id) else { continue; };
 
                                 change_zone_warp_to_pop_range(
                                     &mut data,
@@ -2052,7 +2089,7 @@ pub async fn server_main_loop(
                                 expires_at,
                             } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     if let Some(target_id) =
                                         summoner::process_elemental_primal_finisher(
                                             network.clone(),
@@ -2071,7 +2108,7 @@ pub async fn server_main_loop(
                             }
                             QueuedTaskData::SummonerPrimalRevert { owner_id, pet_id } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     let mut network = network.lock();
                                     summoner::apply_elemental_primal_revert(
                                         &mut network,
@@ -2083,7 +2120,7 @@ pub async fn server_main_loop(
                             }
                             QueuedTaskData::SummonerDemiAutoAttack { owner_id } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index)
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id)
                                     && let Some(target_id) = summoner::process_demi_auto_attack(
                                         network.clone(),
                                         instance,
@@ -2101,7 +2138,7 @@ pub async fn server_main_loop(
                                 ticks_remaining,
                             } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     let hit_targets = {
                                         let mut network = network.lock();
                                         summoner::process_slipstream_lingering_tick(
@@ -2121,7 +2158,7 @@ pub async fn server_main_loop(
                             }
                             QueuedTaskData::SummonerSlipstreamGroundVfx { owner_id, center } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     let object_id = ObjectId(fastrand::u32(..));
                                     {
                                         let mut network = network.lock();
@@ -2145,7 +2182,7 @@ pub async fn server_main_loop(
                             }
                             QueuedTaskData::SummonerSlipstreamGroundVfxCleanup { object_id } => {
                                 let mut data = data.lock();
-                                if let Some(instance) = data.instances.get_mut(*instance_index) {
+                                if let Some(instance) = data.instances.iter_mut().find(|instance| instance.instance_id == *instance_id) {
                                     let mut network = network.lock();
                                     summoner::despawn_slipstream_ground_vfx(
                                         &mut network,
@@ -2171,49 +2208,39 @@ pub async fn server_main_loop(
                         }
                     }
                 }
+                wait_for_work(&TASK_QUEUE_WAKE, next).await;
             }
         });
     }
 
-    // High-frequency (~125ms / 8Hz) encounter loop. Advances only instances that have a director:
-    // their scheduled timeline events and `onTick`, then drains the director tasks those produce.
-    // Kept separate from the 300ms loop so mechanic timing isn't bound to that coarse tick. Locks
-    // data→network, matching the unified lock order across the codebase, so it can't deadlock with
-    // the recv-loop handlers. Player action/position handling is untouched (event-driven).
     {
         let data = data.clone();
         let network = network.clone();
         let gamedata = game_data.clone();
         tokio::task::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(125));
-            interval.tick().await;
             loop {
-                interval.tick().await;
-
                 let now = Instant::now();
-                let mut pending_aoes: Vec<PendingAoe> = Vec::new();
+                let mut pending = Vec::new();
+                let mut next = None;
                 {
-                    let mut data = data.lock();
-                    for instance in data.instances.iter_mut() {
-                        if instance.director.is_none() {
-                            continue;
-                        }
-
-                        encounter_tick(instance, now);
-                        pending_aoes.extend(director_tick(
-                            network.clone(),
-                            gamedata.clone(),
-                            instance,
-                        ));
+                    let mut world = data.lock();
+                    for instance in &mut world.instances {
+                        let (aoes, deadline) = drive_encounter(&network, &gamedata, instance, now);
+                        pending.extend(aoes);
+                        next = next.into_iter().chain(deadline).min();
                     }
                 }
-                // Spawn precise AoE timers after releasing the data lock.
-                schedule_pending_aoes(data.clone(), network.clone(), pending_aoes);
+                schedule_pending_aoes(data.clone(), network.clone(), pending);
+                wait_for_work(&director::external::ENCOUNTER_WAKE, next).await;
             }
         });
     }
 
     while let Some(msg) = recv.recv().await {
+        if let ToServer::HealthCheck(reply) = msg {
+            let _ = reply.send(());
+            continue;
+        }
         let mut to_remove = Vec::new();
 
         let mut handled = handle_chat_messages(
@@ -2426,8 +2453,11 @@ pub async fn server_main_loop(
                         {
                             let common = spawn.get_common_spawn_mut();
                             moved = common.position != position;
+                            let turned = common.rotation != rotation;
                             common.position = position;
                             common.rotation = rotation;
+                            if moved { director::encounter_position_changed(instance); }
+                            else if turned { instance.wake_encounter(); }
                         }
 
                         // Send actor move!
@@ -2495,7 +2525,11 @@ pub async fn server_main_loop(
                     {
                         let mut world = data.lock();
                         if let Some(instance) = world.find_actor_instance_mut(from_actor_id)
-                            && revival::handle_trigger(&mut network.lock(), instance, from_actor_id, &trigger.trigger, Instant::now())
+                            && {
+                                let mut net = network.lock();
+                                duty_wipe::handle_transport(&mut net, instance, from_actor_id, &trigger.trigger)
+                                    || revival::handle_trigger(&mut net, instance, from_actor_id, &trigger.trigger, Instant::now())
+                            }
                         {
                             continue;
                         }
@@ -3918,6 +3952,7 @@ pub async fn server_main_loop(
                     };
 
                     *conditions = new_conditions;
+                    instance.wake_encounter();
                 }
                 ToServer::CommenceDuty(from_actor_id) => {
                     let mut data = data.lock();
@@ -4000,7 +4035,7 @@ pub async fn server_main_loop(
                         .lock()
                         .find_actor_instance_mut(actor)
                         .and_then(|instance| instance.director.as_mut())
-                        .map(|director| director.timeline_command(&action))
+                        .map(|director| director.timeline_command(&action, Some(actor)))
                         .unwrap_or_else(|| "当前不在脚本副本中。".into());
                     let _ = reply.send(result);
                 }
@@ -4202,6 +4237,12 @@ pub async fn server_main_loop(
                     );
                 }
                 ToServer::SetPartyMemberCutsceneFlags(from_actor_id, unk2) => {
+                    if let Some(instance) = data.lock().find_actor_instance_mut(from_actor_id)
+                        && let Some(NetworkedActor::Player { watching_cutscene, .. }) = instance.find_actor_mut(from_actor_id)
+                    {
+                        *watching_cutscene = unk2 & 0x02 != 0;
+                        instance.wake_encounter();
+                    }
                     let mut network = network.lock();
                     // Retail sends this as an ActorControlSelf to every party member (the actor it
                     // applies to is a payload field, not the packet's source), so the marker shows

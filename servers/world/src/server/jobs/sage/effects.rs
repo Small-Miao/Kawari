@@ -323,7 +323,7 @@ pub(super) fn apply(
                 TickEffectKind::DamageMagic,
                 potency,
                 Some(TickDamageSnapshot {
-                    base_amount: modifiers.apply_base_damage(p.calc_magical_damage(potency as u32)),
+                    base_amount: modifiers.snapshot_base_damage(p.calc_magical_damage(potency as u32)),
                     roll_modifiers: modifiers.roll,
                 }),
                 c.caster,

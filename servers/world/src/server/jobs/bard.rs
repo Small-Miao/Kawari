@@ -1055,6 +1055,7 @@ mod tests {
             teleport_query: TeleportQuery::default(),
             distance_range: DistanceRange::Normal,
             conditions: Conditions::default(),
+            watching_cutscene: false,
             executing_gimmick_jump: false,
             inside_instance_exit: false,
             parameters: BaseParameters::default(),
@@ -1065,6 +1066,7 @@ mod tests {
             combo_sequence: 0,
             hated_by: HashMap::new(),
             last_enmity_sent: Default::default(),
+            encounter_damage: Default::default(),
         }
     }
 
